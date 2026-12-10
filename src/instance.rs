@@ -22,7 +22,7 @@ use crate::win::process::Handle;
 
 /// Owns the instance mutex for as long as it lives.
 pub struct InstanceLock {
-    _handle: Handle,
+    _handle: Option<Handle>,
 }
 
 /// The mutex that guards one endpoint. A hash keeps the name short enough for the kernel object
@@ -51,7 +51,10 @@ impl InstanceLock {
             ));
         }
         let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        Ok((InstanceLock { _handle: handle }, already_running))
+        // Only the creator owns the session. A refused contender must not keep the named object
+        // alive after the real owner finishes, including while it reports its startup failure.
+        let owner = if already_running { drop(handle); None } else { Some(handle) };
+        Ok((InstanceLock { _handle: owner }, already_running))
     }
 }
 
@@ -75,6 +78,19 @@ mod tests {
         let (_second, already) = InstanceLock::acquire(&endpoint).expect("second lock");
         assert!(already, "the second acquisition must see the first owner");
         drop(first);
+    }
+
+    #[test]
+    fn a_rejected_startup_does_not_keep_a_finished_owner_alive() {
+        let endpoint = isolated("instance-rejected-startup");
+        let (owner, already) = InstanceLock::acquire(&endpoint).unwrap();
+        assert!(!already);
+        let (rejected, already) = InstanceLock::acquire(&endpoint).unwrap();
+        assert!(already);
+        drop(owner);
+        let (_replacement, already) = InstanceLock::acquire(&endpoint).unwrap();
+        drop(rejected);
+        assert!(!already, "a rejected contender is not an owner and must not pin the session lock");
     }
 
     #[test]

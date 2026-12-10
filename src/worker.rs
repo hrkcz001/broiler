@@ -68,15 +68,15 @@ fn resolve_handle(id: &str) -> Result<isize, Failure> {
 
 fn control_of(params: &Value) -> Result<ddc::DdcControl, Response> {
     let control = string_param(params, "control")?;
-    match control.as_str() {
-        CONTROL_BRIGHTNESS => Ok(ddc::DdcControl::Brightness),
-        CONTROL_CONTRAST => Ok(ddc::DdcControl::Contrast),
-        CONTROL_COLOR_TEMPERATURE => Ok(ddc::DdcControl::ColorTemperature),
-        other => Err(fail(
+    match crate::plan::Control::executable(&control) {
+        Some(crate::plan::Control::Brightness) => Ok(ddc::DdcControl::Brightness),
+        Some(crate::plan::Control::Contrast) => Ok(ddc::DdcControl::Contrast),
+        Some(crate::plan::Control::ColorTemperature) => Ok(ddc::DdcControl::ColorTemperature),
+        _ => Err(fail(
             0,
             "unsupported",
             format!(
-                "`{other}` is not a worker control; brightness, contrast and color_temperature exist"
+                "`{control}` has no executable control path in this build"
             ),
         )),
     }

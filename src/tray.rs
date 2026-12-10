@@ -71,15 +71,19 @@ pub const SETTINGS_REFRESH: u32 = WM_APP + 43;
 
 /// Tray to itself: the coordinator published a state change. Every surface reads the same state.
 pub const STATE_CHANGED: u32 = WM_APP + 44;
+pub const OPERATION_RESULT: u32 = WM_APP + 45;
 
 const ICON_CLASS: &str = "BroilerTrayHost";
+const PUBLICATION_RETRY: usize = 0xB401;
+const ICON_RETRY: usize = 0xB402;
+const MAX_ADD_ATTEMPTS: u8 = 10;
 
 /// How the user activated an icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     /// A left click or an Enter key on the focused icon.
     Primary,
-    /// A double click, which some users reach for instead of a single click.
+    /// Reserved for explicit secondary actions; raw DBLCLK is not a separate activation.
     Secondary,
 }
 
@@ -522,6 +526,9 @@ fn draw_badge(bitmap: &mut Bitmap, value: u32, unit: f32) {
 /// The callbacks the shell invokes. Function pointers keep the window procedure non-generic.
 pub struct Callbacks {
     pub user: *mut c_void,
+    /// Cached live selection with immutable callback tokens. None means the writer is busy.
+    pub selection: Option<fn(*mut c_void) -> Option<Vec<(usize, IconSpec)>>>,
+    pub feedback_context: Option<fn(*mut c_void, usize)>,
     /// Tooltip text for the icon at this monitor slot.
     pub tooltip: fn(*mut c_void, usize) -> String,
     /// The user activated the icon at this slot.
@@ -542,10 +549,28 @@ pub struct Callbacks {
     pub settings_snapshot: fn(*mut c_void) -> crate::win::settings::Snapshot,
     /// Perform one settings action. False means the change was refused and must not be shown.
     pub settings_apply: fn(*mut c_void, crate::win::settings::Action) -> bool,
+    /// Launch-at-logon registration is owned by the backend, never by the dialog.
+    pub startup_apply: fn(*mut c_void, bool) -> bool,
+}
+
+// Test adapter is thread-local so parallel UI tests cannot intercept each other's shell calls.
+#[cfg(test)]
+thread_local! {
+    static SHELL_ADAPTER: std::cell::Cell<Option<fn(u32, &NOTIFYICONDATAW) -> i32>> = const { std::cell::Cell::new(None) };
+}
+
+unsafe fn shell_notify(action: u32, data: &NOTIFYICONDATAW) -> i32 {
+    #[cfg(test)]
+    if let Some(adapter) = SHELL_ADAPTER.with(|adapter| adapter.get()) {
+        return adapter(action, data);
+    }
+    Shell_NotifyIconW(action, data)
 }
 
 /// One installed icon.
 struct Slot {
+    shell_installed: bool,
+    add_attempts: u8,
     identity: [u8; 16],
     uid: u32,
     /// Index into the caller's monitor list.
@@ -573,6 +598,7 @@ impl Drop for Slot {
 
 /// An installed set of icons and the hidden owner window behind them.
 pub struct Tray {
+    flyout_generation: usize,
     window: HWND,
     slots: Vec<Slot>,
     callbacks: Callbacks,
@@ -644,6 +670,7 @@ unsafe extern "system" fn tray_proc(
             0
         }
         CALLBACK_MESSAGE => {
+            tray.sync_selection();
             // Two documented encodings exist, and which one arrives depends on what each icon's own
             // `NIM_SETVERSION` call achieved, so the decoder asks the icon table instead of guessing
             // from the message.
@@ -663,6 +690,18 @@ unsafe extern "system" fn tray_proc(
             tray.publish_state();
             0
         }
+        0x0113 if wparam == PUBLICATION_RETRY => {
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(window, PUBLICATION_RETRY);
+            tray.publish_state();
+            0
+        }
+        0x0113 if wparam == ICON_RETRY => {
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(window, ICON_RETRY);
+            // Refresh cached identities before retrying, so retired IDs are never resurrected.
+            if tray.callbacks.selection.is_some() { tray.sync_selection(); }
+            else { tray.retry_missing(); }
+            0
+        }
         SETTINGS_OPEN => {
             tray.open_settings();
             0
@@ -672,18 +711,22 @@ unsafe extern "system" fn tray_proc(
             0
         }
         crate::win::flyout::OPEN => {
-            // A request to show the flyout for the monitor at this slot, from a left click or from
-            // the command line.
+            // Programmatic show request. Shell gestures toggle synchronously in dispatch.
             tray.open_flyout(wparam as usize);
             0
         }
         crate::win::flyout::RESULT => {
-            // `lParam` 2 means the request is still in flight; 0 and 1 are the outcome.
+            // 2 is pending; 0 verified, 1 failed and 3 acknowledged but unverified.
             if lparam == 2 {
                 tray.flyout_pending(wparam as usize);
             } else {
-                tray.flyout_result(wparam as usize, lparam == 0);
+                tray.flyout_result(wparam as usize, lparam);
             }
+            0
+        }
+        OPERATION_RESULT => {
+            let packed = lparam as usize;
+            tray.operation_feedback(wparam, (packed >> 2).wrapping_sub(1), (packed & 3) as isize);
             0
         }
         0x0111 => {
@@ -726,6 +769,7 @@ impl Tray {
         }
         .max(16);
         let mut tray = Box::new(Tray {
+            flyout_generation: 0,
             window: std::ptr::null_mut(),
             slots: Vec::new(),
             callbacks,
@@ -782,6 +826,8 @@ impl Tray {
                 };
                 let identity = icon_identity(&spec.monitor);
                 let slot = Slot {
+                    shell_installed: false,
+                    add_attempts: 0,
                     identity,
                     uid: (position + 1) as u32,
                     monitor: position,
@@ -805,6 +851,9 @@ impl Tray {
 
     /// Add the icon at `index` and set the version-4 behaviour on it.
     unsafe fn add(&mut self, index: usize) -> bool {
+        self.slots[index].add_attempts += 1;
+        self.slots[index].shell_installed = false;
+        self.slots[index].version_four = false;
         let slot = &self.slots[index];
         let icon = match render_icon(slot.glyph, slot.badge, slot.size as u32) {
             Some(icon) => icon,
@@ -813,16 +862,20 @@ impl Tray {
                 return false;
             }
         };
+        if self.slots[index].icon != 0 {
+            DestroyIcon(self.slots[index].icon as *mut c_void);
+        }
         self.slots[index].icon = icon;
         let mut data = self.data(index, NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID | NIF_SHOWTIP);
         data.uCallbackMessage = CALLBACK_MESSAGE;
         data.hIcon = icon as *mut c_void;
         let tooltip = (self.callbacks.tooltip)(self.callbacks.user, self.slots[index].monitor);
         fill(&mut data.szTip, &tooltip);
-        if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+        if shell_notify(NIM_ADD, &data) == 0 {
             crate::log_error!("the shell refused icon {index} (NIM_ADD)");
             return false;
         }
+        self.slots[index].shell_installed = true;
         // Required after every addition, including one after an Explorer restart. A shell that
         // refuses it still shows the icon, so the refusal only downgrades this icon's callback format
         // instead of discarding a working icon: `decode_callback` routes both encodings.
@@ -843,22 +896,43 @@ impl Tray {
 
     /// Delete the icon of one slot, if it is installed.
     unsafe fn delete(&self, slot: &Slot) {
-        if slot.icon == 0 {
+        if !slot.shell_installed {
             return;
         }
         let data = self.data_for(slot, NIF_GUID);
-        Shell_NotifyIconW(NIM_DELETE, &data);
+        shell_notify(NIM_DELETE, &data);
     }
 
     /// Re-add everything after an Explorer restart.
     fn readd_all(&mut self) {
+        for slot in &mut self.slots {
+            // Explorer loses its copy, not our owned HICON; add destroys our old handle.
+            slot.shell_installed = false;
+            slot.version_four = false;
+            slot.add_attempts = 0;
+        }
+        if self.callbacks.selection.is_some() { self.sync_selection(); }
+        else { self.retry_missing(); }
+    }
+
+    /// One bounded shell attempt per missing slot per pass; no hardware waits or sleeps.
+    fn retry_missing(&mut self) {
+        if !self.installed { return; }
         for index in 0..self.slots.len() {
-            // The old handles were released by the shell; drop ours before composing again.
-            self.slots[index].icon = 0;
-            unsafe {
-                self.add(index);
+            if !self.slots[index].shell_installed && self.slots[index].add_attempts < MAX_ADD_ATTEMPTS {
+                let added = unsafe { self.add(index) };
+                if !added && self.slots[index].add_attempts == MAX_ADD_ATTEMPTS {
+                    crate::log_error!("tray icon {} exhausted its shell-add retry budget; Explorer recovery resets it", self.slots[index].monitor);
+                }
             }
         }
+        if !self.window.is_null() { unsafe {
+            if self.slots.iter().any(|slot| !slot.shell_installed && slot.add_attempts < MAX_ADD_ATTEMPTS) {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(self.window, ICON_RETRY, 500, None);
+            } else {
+                windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(self.window, ICON_RETRY);
+            }
+        } }
     }
 
     /// Ask the shell for the version-4 callback behaviour on one icon.
@@ -872,7 +946,7 @@ impl Tray {
     unsafe fn request_version_four(&mut self, index: usize) -> bool {
         let mut version = self.data(index, NIF_GUID);
         version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &version) != 0
+        shell_notify(NIM_SETVERSION, &version) != 0
     }
 
     /// Update one tooltip, for a state change that matters to the user.
@@ -881,7 +955,7 @@ impl Tray {
             unsafe {
                 let mut data = self.data(index, NIF_TIP | NIF_SHOWTIP | NIF_GUID);
                 fill(&mut data.szTip, text);
-                Shell_NotifyIconW(NIM_MODIFY, &data);
+                shell_notify(NIM_MODIFY, &data);
             }
         }
     }
@@ -916,7 +990,15 @@ impl Tray {
         let monitor = slot.monitor;
         let negotiated = slot.version_four;
         if let Some(activation) = activation_for(event, negotiated) {
-            (self.callbacks.activate)(self.callbacks.user, monitor, activation);
+            // Toggle synchronously at the shell callback boundary. Queuing an OPEN via the
+            // callback loses the distinction between this gesture and a CLI show request, and
+            // permits another press/publication to overtake the toggle.
+            if (self.callbacks.settings_snapshot)(self.callbacks.user).left_click
+                == crate::config::settings::LeftClick::Flyout {
+                self.toggle_flyout(monitor);
+            } else {
+                (self.callbacks.activate)(self.callbacks.user, monitor, activation);
+            }
         } else if opens_menu(event, negotiated) {
             unsafe { self.show_menu() };
         }
@@ -924,6 +1006,8 @@ impl Tray {
 
     /// The right-click menu, with exactly the two documented commands.
     unsafe fn show_menu(&mut self) {
+        // A right-click can also deactivate a flyout over its anchor. It is not a toggle callback.
+        self.flyout = None;
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -1024,7 +1108,7 @@ impl Tray {
             if let Some(icon) = render_icon(glyph, badge, size as u32) {
                 let mut data = self.data(index, NIF_ICON | NIF_GUID);
                 data.hIcon = icon as *mut c_void;
-                if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+                if unsafe { shell_notify(NIM_MODIFY, &data) } != 0 {
                     unsafe { DestroyIcon(self.slots[index].icon as *mut c_void) };
                     self.slots[index].icon = icon;
                 } else {
@@ -1064,7 +1148,9 @@ impl Tray {
             self.callbacks.settings_snapshot,
             self.callbacks.settings_apply,
         );
-        if self.settings.is_none() {
+        if let Some(settings) = self.settings.as_mut() {
+            settings.set_startup_handler(self.callbacks.startup_apply);
+        } else {
             crate::log_error!("the settings window could not be created");
         }
     }
@@ -1082,18 +1168,37 @@ impl Tray {
         window.set_snapshot(&snapshot);
     }
 
-    /// Show the profile flyout for the monitor at `slot`.
-    ///
-    /// The popup is anchored to the icon itself through `Shell_NotifyIconGetRect`; when the shell
-    /// cannot report a rectangle the flyout falls back to the pointer. A previously open flyout for
-    /// another monitor is replaced, so at most one popup exists.
+    /// Consume one completed shell gesture, including a popup hidden by prior deactivation.
+    fn toggle_flyout(&mut self, slot: usize) {
+        if self.flyout.as_ref().is_some_and(|flyout| flyout.target() == slot && flyout.is_open()) {
+            self.flyout = None;
+        } else {
+            self.open_flyout(slot);
+        }
+    }
+
+    /// Show (never toggle) the profile flyout, reusing the existing popup for this target.
+    /// Other targets replace it; the shell icon rectangle supplies its anchor.
     pub fn open_flyout(&mut self, slot: usize) {
+        self.sync_selection();
         let Some(entry) = self.slots.iter().find(|entry| entry.monitor == slot) else {
             return;
         };
+        // OPEN is a show request, not a mouse toggle. Re-show the existing popup even when
+        // deactivation hid it; only an actual shell gesture is allowed to toggle it closed.
+        if let Some(flyout) = self.flyout.as_ref().filter(|flyout| flyout.target() == slot && flyout.is_open()) {
+            if !cfg!(test) { unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(flyout.window_id() as HWND,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW);
+                SetForegroundWindow(flyout.window_id() as HWND);
+            } }
+            return;
+        }
         let anchor = self.icon_rect(entry);
         let content = (self.callbacks.flyout)(self.callbacks.user, slot);
         self.flyout = None;
+        self.flyout_generation = self.flyout_generation.checked_add(1).expect("flyout identity exhausted");
+        if let Some(bind) = self.callbacks.feedback_context { bind(self.callbacks.user, self.flyout_generation); }
         self.flyout = crate::win::flyout::Flyout::open(
             self.window,
             anchor,
@@ -1112,6 +1217,12 @@ impl Tray {
     /// The row's own text and marker do not change: a profile name must not be rewritten because an
     /// operation started, and the marker states what is true, not what was requested.
     pub fn flyout_pending(&mut self, row: usize) {
+        // Pending must reach the notification area even when no popup is open.
+        for index in 0..self.slots.len() {
+            let monitor = self.slots[index].monitor;
+            self.refresh_icon(monitor);
+            self.refresh_tooltip(monitor);
+        }
         let (slot, open) = match self.flyout.as_ref() {
             Some(flyout) => (flyout.target(), flyout.is_open()),
             None => return,
@@ -1131,7 +1242,8 @@ impl Tray {
     /// The marker is never set here from the click: it is re-read from the coordinator's current
     /// snapshot, so a successful apply and a read-only match both show the truth and a refused one
     /// shows the reason in the status area.
-    pub fn flyout_result(&mut self, row: usize, applied: bool) {
+    pub fn flyout_result(&mut self, row: usize, outcome: isize) {
+        self.publish_state();
         let Some(flyout) = self.flyout.as_ref() else {
             return;
         };
@@ -1139,16 +1251,28 @@ impl Tray {
             self.flyout = None;
             return;
         }
-        let slot = flyout.target();
-        if !applied {
+        if outcome == 1 {
             let reason = (self.callbacks.failure)(self.callbacks.user)
                 .unwrap_or_else(|| String::from("the coordinator refused the profile"));
             if let Some(flyout) = self.flyout.as_mut() {
-                flyout.set_state(row, crate::win::flyout::State::Failed(reason));
+                if row == usize::MAX { flyout.set_status(&format!("Failed: {reason}")); }
+                else { flyout.set_state(row, crate::win::flyout::State::Failed(reason)); }
             }
         }
-        self.publish_state();
-        let _ = slot;
+        if outcome == 3 {
+            if let Some(flyout) = self.flyout.as_mut() {
+                flyout.set_status("Writes acknowledged, but readback did not match (unverified).");
+            }
+        }
+    }
+
+    fn operation_feedback(&mut self, generation: usize, row: usize, outcome: isize) {
+        self.sync_selection();
+        if generation != self.flyout_generation {
+            self.publish_state();
+            return;
+        }
+        if outcome == 2 { self.flyout_pending(row); } else { self.flyout_result(row, outcome); }
     }
 
     /// Update every surface that shows state, after one publication from the coordinator.
@@ -1158,6 +1282,7 @@ impl Tray {
     /// reload, a settings write or a selection change, so no path can update one surface and forget
     /// another.
     pub fn publish_state(&mut self) {
+        self.sync_selection();
         for index in 0..self.slots.len() {
             let monitor = self.slots[index].monitor;
             self.refresh_icon(monitor);
@@ -1168,6 +1293,66 @@ impl Tray {
         // open; it is the one place the UI already asks the coordinator for the stored settings.
         let _ = (self.callbacks.settings_snapshot)(self.callbacks.user);
         self.refresh_settings();
+    }
+
+    /// Replace retired callback identities before accepting queued OPEN or shell work.
+    fn sync_selection(&mut self) {
+        let Some(read) = self.callbacks.selection else { return; };
+        let Some(specs) = read(self.callbacks.user) else {
+            if !self.window.is_null() { unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(self.window, PUBLICATION_RETRY, 50, None);
+            } }
+            return;
+        };
+        if self.slots.len() == specs.len() && self.slots.iter().zip(&specs)
+            .all(|(slot, (token, spec))| slot.monitor == *token && slot.identity == icon_identity(&spec.monitor)
+                && slot.badge == if spec.badges { Some(spec.index as u32) } else { None }) {
+            self.retry_missing();
+            return;
+        }
+        self.flyout = None;
+        let size = self.slots.first().map(|slot| slot.size).unwrap_or(16);
+        let mut previous = std::mem::take(&mut self.slots);
+        for slot in &previous {
+            if !specs.iter().any(|(token, spec)| slot.monitor == *token && slot.identity == icon_identity(&spec.monitor)) {
+                unsafe { self.delete(slot); }
+            }
+        }
+        self.monitors.clear();
+        for (token, spec) in specs {
+            // V4 truncates uID to 16 bits. Exhaustion refuses new icons instead of aliasing old work.
+            let Some(uid) = token.checked_add(1).and_then(|uid| u16::try_from(uid).ok()) else {
+                crate::log_error!("tray callback identity space exhausted; refusing a new icon");
+                continue;
+            };
+            if self.monitors.len() <= token { self.monitors.resize(token + 1, String::new()); }
+            self.monitors[token] = spec.monitor.clone();
+            if let Some(index) = previous.iter().position(|slot| slot.monitor == token && slot.identity == icon_identity(&spec.monitor)) {
+                let mut slot = previous.remove(index);
+                let badge = if spec.badges { Some(spec.index as u32) } else { None };
+                if slot.badge != badge {
+                    if !slot.shell_installed {
+                        slot.badge = badge;
+                    } else if let Some(icon) = render_icon(slot.glyph, badge, slot.size as u32) {
+                        let mut data = self.data_for(&slot, NIF_ICON | NIF_GUID);
+                        data.hIcon = icon as *mut c_void;
+                        if unsafe { shell_notify(NIM_MODIFY, &data) } != 0 {
+                            unsafe { DestroyIcon(slot.icon as *mut c_void); }
+                            slot.icon = icon;
+                            slot.badge = badge;
+                        } else {
+                            unsafe { DestroyIcon(icon as *mut c_void); }
+                        }
+                    }
+                }
+                self.slots.push(slot);
+                continue;
+            }
+            self.slots.push(Slot { shell_installed: false, add_attempts: 0, identity: icon_identity(&spec.monitor), uid: uid as u32,
+                monitor: token, glyph: spec.glyph, badge: if spec.badges { Some(spec.index as u32) } else { None },
+                icon: 0, size, version_four: false });
+        }
+        self.retry_missing();
     }
 
     /// Bring the open flyout in line with the state the icons read.
@@ -1184,7 +1369,10 @@ impl Tray {
         }
         let slot = flyout.target();
         let content = (self.callbacks.flyout)(self.callbacks.user, slot);
-        flyout.sync(&content);
+        if !flyout.sync(&content) {
+            // A reload changed row identities; stale labels must not dispatch current row indices.
+            self.flyout = None;
+        }
     }
 
     /// Redraw the icon for a slot from the profile the caller verifies.
@@ -1218,7 +1406,7 @@ impl Tray {
         data.uFlags = NIF_ICON | NIF_GUID;
         data.hIcon = icon as *mut c_void;
         data.guidItem = guid(identity);
-        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+        if unsafe { shell_notify(NIM_MODIFY, &data) } != 0 {
             unsafe { DestroyIcon(self.slots[index].icon as *mut c_void) };
             self.slots[index].icon = icon;
             self.slots[index].glyph = glyph;
@@ -1365,9 +1553,9 @@ pub fn activation_for(event: u32, version_four: bool) -> Option<Activation> {
     if primary {
         return Some(Activation::Primary);
     }
-    if event == WM_LBUTTONDBLCLK {
-        return Some(Activation::Secondary);
-    }
+    // DBLCLK is the second mouse-down, not an additional completed gesture. Its subsequent
+    // UP (legacy) / SELECT (v4) already activates once. Counting both causes close/reopen.
+    if event == WM_LBUTTONDBLCLK { return None; }
     None
 }
 
@@ -1401,6 +1589,370 @@ fn fill(field: &mut [u16], text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static SHELL_CALLS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct FakeShell;
+    impl Drop for FakeShell {
+        fn drop(&mut self) { SHELL_ADAPTER.with(|adapter| adapter.set(None)); }
+    }
+    fn fake_shell() -> FakeShell {
+        SHELL_CALLS.with(|calls| calls.borrow_mut().clear());
+        SHELL_ADAPTER.with(|adapter| adapter.set(Some(|action, data| {
+            SHELL_CALLS.with(|calls| {
+                let mut calls = calls.borrow_mut();
+                let fail = action == NIM_ADD && !calls.contains(&(action, data.uID));
+                calls.push((action, data.uID));
+                i32::from(!fail)
+            })
+        })));
+        FakeShell
+    }
+    fn retry_fixture(specs: &mut Vec<(usize, IconSpec)>) -> Tray {
+        Tray { flyout_generation: 0, window: std::ptr::null_mut(), slots: Vec::new(),
+            taskbar_created: 0, installed: true, monitors: Vec::new(), settings: None, flyout: None,
+            callbacks: Callbacks {
+                user: (specs as *mut Vec<(usize, IconSpec)>).cast(),
+                selection: Some(|user| Some(unsafe { &*(user as *const Vec<(usize, IconSpec)>) }.clone())),
+                feedback_context: None, tooltip: |_, _| String::new(), activate: |_, _, _| {},
+                settings: |_| {}, exit: |_| {}, flyout: |_, _| panic!("unused"), choose: |_, _, _| {},
+                glyph: |_, _| None, failure: |_| None,
+                settings_snapshot: |_| crate::win::settings::Snapshot { left_click: crate::config::settings::LeftClick::Cycle,
+                    always_show_monitor_name: false, monitors: 0, profiles: 0, start_at_logon: false },
+                settings_apply: |_, _| false, startup_apply: |_, _| false,
+            } }
+    }
+    fn retry_spec(token: usize) -> (usize, IconSpec) {
+        (token, IconSpec { monitor: format!("fake-{token}"), glyph: Glyph::Monitor,
+            index: token + 1, badges: false })
+    }
+
+    #[test]
+    fn failed_shell_add_retries_identical_topology() {
+        let _shell = fake_shell();
+        let mut specs = vec![retry_spec(0)];
+        let mut tray = retry_fixture(&mut specs);
+        tray.sync_selection();
+        tray.sync_selection();
+        let adds = SHELL_CALLS.with(|calls| calls.borrow().iter().filter(|call| **call == (NIM_ADD, 1)).count());
+        assert_eq!(adds, 2, "unchanged topology must retry a refused NIM_ADD");
+        tray.sync_selection();
+        assert_eq!(SHELL_CALLS.with(|calls| calls.borrow().iter().filter(|call| **call == (NIM_ADD, 1)).count()), 2,
+            "a successful addition must stop retries");
+    }
+
+    #[test]
+    fn shell_retry_timer_recovers_and_never_retries_retired_ids() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, HWND_MESSAGE, PM_REMOVE, WM_TIMER};
+        let _shell = fake_shell();
+        let mut specs = vec![retry_spec(0)];
+        let mut tray = retry_fixture(&mut specs);
+        let class = to_wide("STATIC");
+        tray.window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0,
+            HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!tray.window.is_null());
+        unsafe { SetWindowLongPtrW(tray.window, GWLP_USERDATA, &mut tray as *mut Tray as isize); }
+        tray.sync_selection();
+        assert!(!tray.slots[0].shell_installed);
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        let mut message = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { PeekMessageW(&mut message, tray.window, WM_TIMER, WM_TIMER, PM_REMOVE) }, 0);
+        assert_eq!(message.wParam, ICON_RETRY);
+        unsafe { tray_proc(tray.window, message.message, message.wParam, message.lParam); }
+        assert!(tray.slots[0].shell_installed);
+        // A second missing identity retires before its queued timer reaches the host.
+        specs.push(retry_spec(1));
+        tray.sync_selection();
+        assert!(!tray.slots[1].shell_installed);
+        specs.pop();
+        unsafe { tray_proc(tray.window, WM_TIMER, ICON_RETRY, 0); }
+        assert_eq!(tray.slots.len(), 1);
+        SHELL_CALLS.with(|calls| {
+            let calls = calls.borrow();
+            assert_eq!(calls.iter().filter(|call| **call == (NIM_ADD, 2)).count(), 1);
+            assert_eq!(calls.iter().filter(|call| **call == (NIM_ADD, 1)).count(), 2,
+                "surviving installed icons must not be deleted and re-added");
+            assert!(!calls.contains(&(NIM_DELETE, 1)));
+        });
+    }
+
+    #[test]
+    fn explorer_recovery_retries_a_refused_add_and_renegotiates_version() {
+        let _shell = fake_shell();
+        let mut specs = vec![retry_spec(0)];
+        let mut tray = retry_fixture(&mut specs);
+        tray.sync_selection();
+        tray.sync_selection();
+        SHELL_CALLS.with(|calls| calls.borrow_mut().clear());
+        tray.readd_all();
+        assert!(!tray.slots[0].shell_installed);
+        assert!(!tray.slots[0].version_four);
+        tray.sync_selection();
+        assert!(tray.slots[0].shell_installed);
+        assert!(tray.slots[0].version_four);
+        SHELL_CALLS.with(|calls| assert_eq!(calls.borrow().iter().filter(|call| **call == (NIM_SETVERSION, 1)).count(), 1));
+    }
+
+    #[test]
+    fn persistently_refused_shell_add_has_a_bounded_retry_budget() {
+        let _shell = fake_shell();
+        SHELL_ADAPTER.with(|adapter| adapter.set(Some(|action, data| {
+            SHELL_CALLS.with(|calls| calls.borrow_mut().push((action, data.uID)));
+            0
+        })));
+        let mut specs = vec![retry_spec(0)];
+        let mut tray = retry_fixture(&mut specs);
+        for _ in 0..30 { tray.sync_selection(); }
+        assert!(!tray.slots[0].shell_installed);
+        assert_eq!(SHELL_CALLS.with(|calls| calls.borrow().iter().filter(|call| **call == (NIM_ADD, 1)).count()), MAX_ADD_ATTEMPTS as usize);
+        tray.readd_all();
+        assert_eq!(tray.slots[0].add_attempts, 1,
+            "Explorer recovery must reset an exhausted budget and attempt installation again");
+        assert_eq!(SHELL_CALLS.with(|calls| calls.borrow().iter().filter(|call| **call == (NIM_ADD, 1)).count()), MAX_ADD_ATTEMPTS as usize + 1);
+        specs.clear();
+        tray.sync_selection();
+        tray.sync_selection();
+        assert!(tray.is_empty());
+        assert!(!SHELL_CALLS.with(|calls| calls.borrow().iter().any(|call| call.0 == NIM_DELETE)),
+            "an allocated HICON does not mean the shell installed it");
+    }
+
+    #[test]
+    fn topology_change_updates_a_survivors_badge() {
+        let _shell = fake_shell();
+        let mut specs = vec![retry_spec(0)];
+        let mut tray = retry_fixture(&mut specs);
+        tray.sync_selection();
+        tray.sync_selection();
+        specs[0].1.badges = true;
+        specs[0].1.index = 2;
+        specs.push(retry_spec(1));
+        tray.sync_selection();
+        assert_eq!(tray.slots[0].badge, Some(2));
+    }
+
+    #[test]
+    fn tray_click_closes_the_same_flyout_even_after_shell_deactivation() {
+        use crate::win::flyout::{Content, Item, State};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, SetCursorPos};
+        let callbacks = Callbacks {
+            user: std::ptr::null_mut(), selection: None, feedback_context: None,
+            tooltip: |_, _| String::new(), activate: |_, _, _| {}, settings: |_| {}, exit: |_| {},
+            flyout: |_, _| Content { title: "Profiles".into(), items: vec![Item {
+                id: "day".into(), name: "Day".into(), icon: "day".into(), state: State::Current }] },
+            choose: |_, _, _| {}, glyph: |_, _| None, failure: |_| None,
+            settings_snapshot: |_| crate::win::settings::Snapshot { left_click: crate::config::settings::LeftClick::Flyout,
+                always_show_monitor_name: false, monitors: 1, profiles: 1, start_at_logon: false },
+            settings_apply: |_, _| false, startup_apply: |_, _| false,
+        };
+        let mut tray = Tray { flyout_generation: 0, window: std::ptr::null_mut(),
+            slots: vec![Slot { shell_installed: false, add_attempts: 0, identity: icon_identity("fixture"), uid: 1, monitor: 0,
+                glyph: Glyph::Day, badge: None, icon: 0, size: 16, version_four: true }],
+            callbacks, taskbar_created: 0, installed: false, monitors: vec!["fixture".into()], settings: None, flyout: None };
+        // First prove the ordinary already-open case through the production opener.
+        tray.open_flyout(0);
+        assert!(tray.flyout.as_ref().unwrap().is_open());
+        let shown = tray.flyout.as_ref().unwrap().window_id();
+        tray.open_flyout(0);
+        assert_eq!(tray.flyout.as_ref().unwrap().window_id(), shown, "programmatic OPEN must be idempotent");
+        tray.dispatch(NIN_SELECT, 1);
+        assert!(tray.flyout.is_none(), "same tray icon must toggle closed, not replace the popup");
+        // Explorer activates before delivering NIN_SELECT. This must still be one close gesture.
+        let mut cursor = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut cursor); }
+        let anchor = RECT { left: cursor.x, top: cursor.y, right: cursor.x + 20, bottom: cursor.y + 20 };
+        tray.flyout = crate::win::flyout::Flyout::open(std::ptr::null_mut(), Some(anchor),
+            (tray.callbacks.flyout)(tray.callbacks.user, 0), 0, tray.callbacks.user, tray.callbacks.choose);
+        let window = tray.flyout.as_ref().unwrap().window_id() as HWND;
+        unsafe { SetCursorPos(cursor.x, cursor.y); SendMessageW(window, 0x0006, 0, 0); }
+        assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }, 0,
+            "anchor deactivation must hide before the shell callback");
+        tray.refresh_flyout(); // Publications between deactivation and shell callback must not lose the gesture.
+        tray.dispatch(NIN_SELECT, 1);
+        assert!(tray.flyout.is_none(), "deactivation before shell callback must not reopen the flyout");
+        assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(window) }, 0,
+            "consuming the close gesture must release the hidden HWND");
+        tray.dispatch(NIN_SELECT, 1);
+        assert!(tray.flyout.as_ref().unwrap().is_open(), "the following click must open normally");
+        // Reproduce the actual rapid double-click sequence, not just a lone mocked OPEN.
+        // Every release toggles exactly once, including Explorer's DBLCLK second press.
+        for click in 0..40 {
+            let was_open = tray.flyout.as_ref().is_some_and(|flyout| flyout.is_open());
+            tray.dispatch(if click % 2 == 0 { 0x0201 } else { WM_LBUTTONDBLCLK }, 1);
+            assert_eq!(tray.flyout.is_some(), was_open, "press cannot toggle");
+            tray.dispatch(WM_LBUTTONUP, 1);
+            assert_eq!(tray.flyout.is_some(), was_open, "v4 raw UP cannot toggle");
+            tray.refresh_flyout();
+            tray.dispatch(NIN_SELECT, 1);
+            assert_eq!(tray.flyout.is_some(), !was_open, "release {click} must toggle once");
+        }
+    }
+
+    #[test]
+    fn publication_retires_empty_selection_and_queued_shell_callbacks() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, HWND_MESSAGE, PM_REMOVE, WM_TIMER};
+        let busy = std::cell::Cell::new(true);
+        let callbacks = Callbacks {
+            user: (&busy as *const std::cell::Cell<bool>).cast_mut().cast(),
+            selection: Some(|user| if unsafe { &*(user as *const std::cell::Cell<bool>) }.get() { None } else { Some(Vec::new()) }), feedback_context: None,
+            tooltip: |_, _| String::new(), activate: |_, _, _| panic!("retired shell event dispatched"),
+            settings: |_| {}, exit: |_| {}, flyout: |_, _| panic!("retired OPEN dispatched"),
+            choose: |_, _, _| {}, glyph: |_, _| None, failure: |_| None,
+            settings_snapshot: |_| crate::win::settings::Snapshot { left_click: crate::config::settings::LeftClick::Cycle,
+                always_show_monitor_name: false, monitors: 0, profiles: 0, start_at_logon: false },
+            settings_apply: |_, _| false, startup_apply: |_, _| false,
+        };
+        let mut tray = Tray { flyout_generation: 0, window: std::ptr::null_mut(), slots: vec![Slot { shell_installed: false, add_attempts: 0, identity: icon_identity("mon-a"),
+            uid: 1, monitor: 0, glyph: Glyph::Monitor, badge: None, icon: 0, size: 16, version_four: true }],
+            callbacks, taskbar_created: 0, installed: false, monitors: vec!["mon-a".into()], settings: None, flyout: None };
+        let class = to_wide("STATIC");
+        tray.window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!tray.window.is_null());
+        unsafe { SetWindowLongPtrW(tray.window, GWLP_USERDATA, &mut tray as *mut Tray as isize); }
+        tray.publish_state();
+        assert_eq!(tray.len(), 1, "busy publication preserves cached slots without waiting");
+        busy.set(false);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut message = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { PeekMessageW(&mut message, tray.window, WM_TIMER, WM_TIMER, PM_REMOVE) }, 0,
+            "a publication observed before coordinator unlock must schedule a nonblocking retry");
+        unsafe { tray_proc(tray.window, message.message, message.wParam, message.lParam); }
+        assert!(tray.is_empty(), "empty selection must retire the installed slots");
+        tray.dispatch(NIN_SELECT, 1);
+        tray.open_flyout(0);
+    }
+
+    #[test]
+    fn production_flyout_feedback_keeps_failed_and_unverified_outcomes_distinct() {
+        use crate::win::flyout::{Content, Item, State, Flyout};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetWindowTextW, SendMessageW};
+        fn content(_: *mut c_void, _: usize) -> Content {
+            Content { title: "Fixture profiles".into(), items: vec![Item { id: "warm".into(), name: "Warm".into(), icon: "day".into(), state: State::Current }] }
+        }
+        let callbacks = Callbacks {
+            user: std::ptr::null_mut(), selection: None, feedback_context: None, tooltip: |_, _| String::new(), activate: |_, _, _| {}, settings: |_| {}, exit: |_| {}, flyout: content, choose: |_, _, _| {}, glyph: |_, _| None, failure: |_| Some("driver refused the write".into()),
+            settings_snapshot: |_| crate::win::settings::Snapshot { left_click: crate::config::settings::LeftClick::Cycle, always_show_monitor_name: false, monitors: 1, profiles: 1, start_at_logon: false }, settings_apply: |_, _| true, startup_apply: |_, _| false,
+        };
+        let flyout = Flyout::open(std::ptr::null_mut(), None, content(std::ptr::null_mut(), 0), 0, callbacks.user, callbacks.choose).expect("fixture flyout");
+        let window = flyout.window_id() as HWND;
+        let mut tray = Tray { flyout_generation: 0, window: std::ptr::null_mut(), slots: Vec::new(), taskbar_created: 0, installed: false, monitors: Vec::new(), settings: None, flyout: Some(flyout), callbacks };
+        let status = || unsafe {
+            let mut text = [0u16; 256];
+            let length = GetWindowTextW(GetDlgItem(window, 3), text.as_mut_ptr(), text.len() as i32);
+            String::from_utf16_lossy(&text[..length as usize])
+        };
+        // Exercise the real host message route, including packed row/outcome decoding.
+        let class = to_wide("STATIC");
+        tray.window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0,
+            windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!tray.window.is_null());
+        unsafe {
+            SetWindowLongPtrW(tray.window, GWLP_USERDATA, &mut tray as *mut Tray as isize);
+            tray_proc(tray.window, OPERATION_RESULT, 99, ((1usize << 2) | 1) as isize);
+        }
+        assert!(!status().contains("refused"), "late result must not modify a replacement flyout");
+        tray.flyout_pending(usize::MAX);
+        assert!(status().contains("Applying"), "cycle must report pending without a selected row");
+        unsafe {
+            let mut item: windows_sys::Win32::UI::Controls::LVITEMW = std::mem::zeroed();
+            item.mask = windows_sys::Win32::UI::Controls::LVIF_IMAGE;
+            item.iItem = 0;
+            assert_ne!(SendMessageW(GetDlgItem(window, 2), 0x104B, 0, &mut item as *mut _ as isize), 0);
+            assert_eq!(item.iImage, -2, "cycle pending must clear the native Current marker");
+        }
+        tray.flyout_result(usize::MAX, 1);
+        assert!(status().contains("driver refused"), "cycle failure must not disappear without a row");
+        tray.flyout_pending(0);
+        assert!(status().contains("Applying"));
+        tray.flyout_result(0, 1);
+        assert!(status().contains("driver refused"), "publication must not erase failure feedback: {}", status());
+        tray.flyout_result(0, 3);
+        assert!(status().contains("unverified"));
+        assert!(!status().contains("refused"));
+    }
+
+    #[test]
+    fn profile_reload_closes_a_flyout_with_stale_row_identities() {
+        use crate::win::flyout::{Content, Item, State, Flyout};
+        fn content(user: *mut c_void, _: usize) -> Content {
+            let replaced = unsafe { *(user as *const bool) };
+            Content { title: "Profiles".into(), items: vec![Item {
+                id: if replaced { "night" } else { "day" }.into(),
+                name: if replaced { "Night" } else { "Day" }.into(),
+                icon: "day".into(), state: State::Normal,
+            }] }
+        }
+        let mut replaced = false;
+        let user = (&mut replaced as *mut bool).cast();
+        let callbacks = Callbacks {
+            user, selection: None, feedback_context: None, tooltip: |_, _| String::new(), activate: |_, _, _| {}, settings: |_| {},
+            exit: |_| {}, flyout: content, choose: |_, _, _| {}, glyph: |_, _| None,
+            failure: |_| None, settings_snapshot: |_| crate::win::settings::Snapshot {
+                left_click: crate::config::settings::LeftClick::Cycle,
+                always_show_monitor_name: false, monitors: 1, profiles: 1, start_at_logon: false,
+            }, settings_apply: |_, _| true, startup_apply: |_, _| false,
+        };
+        let popup = Flyout::open(std::ptr::null_mut(), None, content(user, 0), 0, user,
+            callbacks.choose).expect("native popup");
+        let window = popup.window_id() as HWND;
+        let mut tray = Tray { flyout_generation: 0, window: std::ptr::null_mut(), slots: Vec::new(), callbacks,
+            taskbar_created: 0, installed: false, monitors: Vec::new(), settings: None,
+            flyout: Some(popup) };
+        replaced = true;
+        assert!(replaced);
+        tray.refresh_flyout();
+        assert!(tray.flyout.is_none(), "stale profile rows must no longer be actionable");
+        assert_eq!(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(window) }, 0);
+    }
+
+    #[test]
+    fn production_settings_open_installs_startup_callback_and_restores_effective_state() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetWindowTextW, SendMessageW};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        struct Context { effective: bool, refuse: bool, calls: usize }
+        fn snapshot(user: *mut c_void) -> crate::win::settings::Snapshot {
+            let context = unsafe { &*(user as *const Context) };
+            crate::win::settings::Snapshot { left_click: crate::config::settings::LeftClick::Cycle, always_show_monitor_name: false, monitors: 1, profiles: 2, start_at_logon: context.effective }
+        }
+        fn apply(user: *mut c_void, enabled: bool) -> bool {
+            let context = unsafe { &mut *(user as *mut Context) };
+            context.calls += 1;
+            if context.refuse { return false; }
+            context.effective = enabled;
+            true
+        }
+        let mut context = Context { effective: false, refuse: false, calls: 0 };
+        let mut tray = Tray { flyout_generation: 0,
+            window: std::ptr::null_mut(), slots: Vec::new(), taskbar_created: 0, installed: false, monitors: Vec::new(), settings: None, flyout: None,
+            callbacks: Callbacks {
+                user: (&mut context as *mut Context).cast(), selection: None, feedback_context: None, tooltip: |_, _| String::new(), activate: |_, _, _| {}, settings: |_| {}, exit: |_| {}, flyout: |_, _| panic!("unused"), choose: |_, _, _| {}, glyph: |_, _| None, failure: |_| None,
+                settings_snapshot: snapshot, settings_apply: |_, _| true, startup_apply: apply,
+            },
+        };
+        // Exercise the actual production opener, not a dialog fixture that installs its own handler.
+        tray.open_settings();
+        let window = tray.settings.as_ref().expect("production settings dialog").window_id() as HWND;
+        unsafe {
+            let checkbox = GetDlgItem(window, crate::win::settings::STARTUP_BOX);
+            assert_ne!(IsWindowEnabled(checkbox), 0, "production opener must enable startup editing");
+            SendMessageW(checkbox, 0x00F1, 1, 0);
+            SendMessageW(window, 0x0111, crate::win::settings::STARTUP_BOX as usize, 0);
+            assert_eq!(context.calls, 1, "callback must receive the tray user context");
+            assert!(context.effective);
+            assert_eq!(SendMessageW(checkbox, 0x00F0, 0, 0), 1);
+            context.refuse = true;
+            SendMessageW(checkbox, 0x00F1, 0, 0);
+            SendMessageW(window, 0x0111, crate::win::settings::STARTUP_BOX as usize, 0);
+            assert_eq!(context.calls, 2);
+            assert_eq!(SendMessageW(checkbox, 0x00F0, 0, 0), 1, "failure must restore read-back state");
+            let mut text = [0u16; 256];
+            let length = GetWindowTextW(GetDlgItem(window, 107), text.as_mut_ptr(), text.len() as i32);
+            assert!(String::from_utf16_lossy(&text[..length as usize]).contains("not saved"));
+        }
+    }
 
     #[test]
     fn an_icon_identity_is_stable_per_monitor_and_differs_between_monitors() {
@@ -1647,6 +2199,24 @@ mod tests {
     }
 
     #[test]
+    fn rapid_click_sequences_activate_once_per_release_not_per_double_click_notification() {
+        // Explorer's second press is DBLCLK rather than DOWN, but it still has UP + SELECT.
+        // Do not debounce by time: every completed rapid click must be delivered.
+        for version_four in [false, true] {
+            for clicks in 1..=100 {
+                let mut events = Vec::new();
+                for click in 0..clicks {
+                    events.push(if click % 2 == 0 { 0x0201 } else { WM_LBUTTONDBLCLK });
+                    events.push(WM_LBUTTONUP);
+                    if version_four { events.push(NIN_SELECT); }
+                }
+                let count = events.into_iter().filter_map(|event| activation_for(event, version_four)).count();
+                assert_eq!(count, clicks, "{clicks} rapid clicks, v4={version_four}");
+            }
+        }
+    }
+
+    #[test]
     fn one_physical_click_starts_exactly_one_activation() {
         // Observed on this machine with a version-4 icon: one left click delivers all three of these.
         // Reacting to each one opened the flyout three times and would have applied a profile three
@@ -1665,7 +2235,7 @@ mod tests {
         assert_eq!(legacy, vec![Activation::Primary]);
         assert_eq!(
             activation_for(WM_LBUTTONDBLCLK, true),
-            Some(Activation::Secondary)
+            None
         );
     }
 

@@ -142,8 +142,11 @@ impl WorkerTransport {
                 "unknown_monitor" => TransportError::UnknownMonitor(failure.message),
                 "unsupported" => TransportError::Unsupported(failure.message),
                 "timeout" => TransportError::Timeout(failure.message),
+                "protocol_error" => TransportError::Protocol(failure.message),
+                "transport_error" => TransportError::Transport(failure.message),
                 other => TransportError::Transport(format!("{other}: {}", failure.message)),
             },
+            SupervisorError::Protocol(reason) => TransportError::Protocol(reason),
             other => TransportError::Transport(other.message()),
         })
     }
@@ -179,10 +182,12 @@ impl Transport for WorkerTransport {
 
     fn capabilities(&mut self, monitor: &str) -> Result<Option<String>, TransportError> {
         match self.call("capabilities", json!({"monitor": monitor})) {
-            Ok(result) => Ok(result
-                .get("raw")
-                .and_then(Value::as_str)
-                .map(str::to_string)),
+            Ok(result) => {
+                #[derive(serde::Deserialize)]
+                struct Body { raw: String }
+                let body: Body = value_of(result, "capabilities reply")?;
+                Ok(Some(body.raw))
+            },
             // A display that cannot report its capabilities is not an error for the caller: it only
             // means a native value cannot be checked against the panel's own list.
             Err(TransportError::Unsupported(_)) => Ok(None),
@@ -192,15 +197,16 @@ impl Transport for WorkerTransport {
 
     fn read(&mut self, monitor: &str, control: &str) -> Result<ControlReading, TransportError> {
         let result = self.call("read", json!({"monitor": monitor, "control": control}))?;
+        #[derive(serde::Deserialize)]
+        struct Body {
+            minimum: Option<u64>, value: u64, maximum: Option<u64>, backend: String,
+        }
+        let body: Body = value_of(result, "control reading")?;
         Ok(ControlReading {
-            minimum: result.get("minimum").and_then(Value::as_u64),
-            current: result.get("value").and_then(Value::as_u64).unwrap_or(0),
-            maximum: result.get("maximum").and_then(Value::as_u64),
-            backend: result
-                .get("backend")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
+            minimum: body.minimum,
+            current: body.value,
+            maximum: body.maximum,
+            backend: body.backend,
         })
     }
 
@@ -213,15 +219,18 @@ impl Transport for WorkerTransport {
         let result = self.call(
             "write",
             json!({"monitor": monitor, "control": control, "value": value}),
-        )?;
+        ).map_err(|error| match error {
+            TransportError::Transport(message) => TransportError::Transport(format!("{message}; hardware outcome unknown")),
+            TransportError::Protocol(message) => TransportError::Protocol(format!("{message}; hardware outcome unknown")),
+            other => other,
+        })?;
+        #[derive(serde::Deserialize)]
+        struct Body { observed: u64, write_backend: String }
+        let body: Body = value_of(result, "write reply; hardware outcome unknown")?;
         Ok(WriteOutcome {
             native_target: value,
-            observed: result.get("observed").and_then(Value::as_u64).unwrap_or(u64::MAX),
-            backend: result
-                .get("write_backend")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
+            observed: body.observed,
+            backend: body.write_backend,
         })
     }
 }
@@ -410,6 +419,78 @@ impl Transport for FakeTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn worker_reply(result: Value) -> WorkerTransport {
+        worker_response(crate::ipc::Response {
+            id: 1, ok: true, result: Some(result), error: None,
+        })
+    }
+
+    fn worker_response(response: crate::ipc::Response) -> WorkerTransport {
+        let frame = crate::ipc::encode_frame(&response).unwrap();
+        let bytes = frame.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+        let command = WorkerCommand {
+            program: PathBuf::from("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                format!("$s=[Console]::OpenStandardOutput(); $b=[byte[]]({bytes}); $s.Write($b,0,$b.Length); $s.Flush(); Start-Sleep -Seconds 10")],
+        };
+        WorkerTransport::with_supervisor(Supervisor::with_timeouts(command,
+            std::time::Duration::from_secs(5), std::time::Duration::from_secs(5)))
+    }
+
+    #[test]
+    fn malformed_capabilities_reply_is_not_absent_capabilities() {
+        let mut transport = worker_reply(json!({"raw": 42}));
+        assert!(matches!(transport.capabilities("fixture"), Err(TransportError::Protocol(_))),
+            "only a positive unsupported reply may become absent capabilities");
+    }
+
+    #[test]
+    fn malformed_read_reply_never_invents_zero() {
+        let mut transport = worker_reply(json!({"value": "lost", "backend": "fixture"}));
+        assert!(matches!(transport.read("fixture", "brightness"), Err(TransportError::Protocol(_))),
+            "an invalid reading is not an observed zero");
+    }
+
+    #[test]
+    fn malformed_write_reply_is_unknown_not_acknowledged_unverified() {
+        let mut transport = worker_reply(json!({"write_backend": "fixture"}));
+        assert!(matches!(transport.write("fixture", "color_temperature", 8), Err(TransportError::Protocol(_))),
+            "a lost readback must not become acknowledged preset mismatch");
+    }
+
+    #[test]
+    fn a_worker_losing_the_write_response_keeps_the_outcome_unknown() {
+        let mut transport = WorkerTransport::with_supervisor(Supervisor::with_timeouts(
+            WorkerCommand { program: PathBuf::from("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+                args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                    "$r=[System.IO.BinaryReader]::new([Console]::OpenStandardInput()); $n=$r.ReadUInt32(); $null=$r.ReadBytes([int]$n); exit 0".into()] },
+            std::time::Duration::from_secs(2), std::time::Duration::from_secs(5)));
+        let error = transport.write("fixture", "brightness", 35).unwrap_err();
+        assert_eq!(error.kind(), "transport_error");
+        assert!(error.message().contains("unknown"), "lost write response must retain uncertainty: {error:?}");
+        let supervisor = transport.supervisor_mut();
+        assert!(!supervisor.is_running());
+        assert!(supervisor.is_quarantined() || supervisor.last_termination().is_some_and(|exit| exit.confirmed),
+            "a worker must be confirmed gone or quarantine the transport");
+    }
+
+    #[test]
+    fn worker_failure_kinds_survive_the_supervisor_transport_boundary() {
+        for kind in ["timeout", "protocol_error", "transport_error", "unknown_monitor", "unsupported"] {
+            let mut transport = worker_response(crate::ipc::Response {
+                id: 1, ok: false, result: None,
+                error: Some(crate::ipc::Failure::new(kind, "fixture failure")),
+            });
+            let result = transport.capabilities("fixture");
+            if kind == "unsupported" { assert_eq!(result, Ok(None)); }
+            else {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), kind);
+                assert_eq!(error.message(), "fixture failure");
+            }
+        }
+    }
 
     #[test]
     fn fake_transport_validates_monitor_identity() {

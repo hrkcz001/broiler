@@ -27,6 +27,25 @@ pub enum Control {
 }
 
 impl Control {
+    /// Executable controls, shared by CLI, coordinator and worker. Other enum variants are
+    /// schema/planner vocabulary only; adding one here requires a real validated backend.
+    pub const EXECUTABLE: &'static [Control] = &[
+        Control::Brightness, Control::Contrast, Control::ColorTemperature,
+    ];
+
+    pub fn executable(name: &str) -> Option<Control> {
+        Self::EXECUTABLE.iter().copied().find(|control| control.name() == name)
+    }
+
+    /// The production temperature path is preset-only; 0x0C is not executable in this build.
+    pub fn executable_vcp(self) -> Option<u8> {
+        match self {
+            Control::ColorTemperature => Some(0x14),
+            control if Self::EXECUTABLE.contains(&control) => control.vcp_code(),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Control::Brightness => "brightness",

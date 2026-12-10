@@ -1,6 +1,6 @@
 # Parameters, units, and native values
 
-Reference for the required v1 control surface. Data locations are specified in [the storage contract](storage.md). Source rationale and the numbered Microsoft/ddcutil source list are in [the architecture](architecture.md). Implementation status: brightness and contrast have production read/write paths; parsing/planning for other fields is not proof of production backend support. The current repair work order is `docs/handoff-v2-2026-10-25.md`. Every claim about a specific display's behavior is either marked as standard intent or left explicitly unverified.
+Reference for the v1 control design. Data locations are specified in [the storage contract](storage.md). The numbered source list is in [the architecture](architecture.md). Executable controls currently are brightness, contrast and advertised native VCP `0x14` color-temperature presets. The broader registry below includes schema/design requirements, not a claim that all mechanisms ship. In particular, Windows temperature enum ordinals are not monitor-native VCP values; Kelvin intents, VCP `0x0C`, color presets, RGB gains and audio controls are not production write paths. Dated repair handoffs are historical. Display-specific behavior needs separately dated hardware evidence.
 
 ## Value model
 
@@ -9,7 +9,7 @@ Three distinct kinds of value, never interchangeable:
 | Kind | Written as | Meaning |
 |---|---|---|
 | Percent | `35`, `{ percent = 35 }` | Fraction of the monitor's usable range, 0..100. Continuous controls only. |
-| Native | `{ raw = 0x80 }`, `{ raw = 5 }` | One exact byte for that control, validated against the device's range or enumerated set |
+| Native | `{ raw = 0x80 }`, `{ raw = 5 }` | One exact native integer payload for that control, validated against the device's range or enumerated set |
 | Named intent | `"6500k"`, `"srgb"`, `{ kelvin = 6500 }` | A requested standard meaning that the daemon resolves to one native value |
 
 Rules:
@@ -37,7 +37,7 @@ Readback comparison uses the resolved native value, not the unrepresentable perc
 |---|---|---|---|
 | `brightness` | `0x10` | continuous | `Get/SetMonitorBrightness` first, else `0x10` |
 | `contrast` | `0x12` | continuous | `Get/SetMonitorContrast` first, else `0x12` |
-| `color_temperature` | `0x14` (enumerated) or `0x0C` (request) | native integer, set- or range-validated per device | `Get/SetMonitorColorTemperature` first, else validated VCP path |
+| `color_temperature` | production: `0x14`; design only: `0x0C` | advertised native preset in production | VCP `0x14` only; never substitute `MC_COLOR_TEMPERATURE` enum ordinals |
 | `color_preset` | `0x14` | enumerated | `0x14` only |
 | `rgb_gain.red` | `0x16` | continuous | `Get/SetMonitorRedGreenOrBlueGain` first, else `0x16` |
 | `rgb_gain.green` | `0x18` | continuous | same, else `0x18` |

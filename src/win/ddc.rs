@@ -480,13 +480,24 @@ pub(crate) fn write_control(
     control: DdcControl,
     value: u32,
 ) -> Result<&'static str, DdcError> {
-    if control.has_high_level() && set_high_level(handle, control == DdcControl::Contrast, value).is_ok()
-    {
+    write_control_with(control, value,
+        |contrast, value| set_high_level(handle, contrast, value),
+        |code, value| set_vcp(handle, code, value))
+}
+
+fn write_control_with(
+    control: DdcControl,
+    value: u32,
+    high_level: impl FnOnce(bool, u32) -> Result<(), DdcError>,
+    vcp: impl FnOnce(u8, u32) -> Result<(), DdcError>,
+) -> Result<&'static str, DdcError> {
+    // Choose before attempting a write. A generic API failure does not prove refusal:
+    // the first setter may already have changed the display, so never try another one.
+    if control.has_high_level() {
+        high_level(control == DdcControl::Contrast, value)?;
         return Ok("dxva2-high-level");
     }
-    // A high-level failure is not retried at the low level when the outcome is uncertain: only a
-    // definite refusal falls through, and the caller verifies by readback either way.
-    set_vcp(handle, control.vcp(), value)?;
+    vcp(control.vcp(), value)?;
     Ok("dxva2-vcp")
 }
 
@@ -526,6 +537,32 @@ pub fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setter_failure_never_replays_through_an_alternate_backend() {
+        for error in [DdcError::Timeout { waited_ms: 50 }, DdcError::Api { call: "SetMonitorBrightness", win32_error: 31 }, DdcError::Crashed] {
+            for control in [DdcControl::Brightness, DdcControl::Contrast] {
+                let mut high_calls = 0;
+                let mut vcp_calls = 0;
+                let result = write_control_with(control, 35,
+                    |_, value| { high_calls += 1; assert_eq!(value, 35); Err(error.clone()) },
+                    |_, _| { vcp_calls += 1; Ok(()) });
+                assert_eq!(vcp_calls, 0, "an uncertain setter is never replayed");
+                assert_eq!(high_calls, 1);
+                assert_eq!(result, Err(error.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn preset_setter_uses_only_vcp_and_preserves_the_native_value() {
+        let mut vcp_calls = 0;
+        let result = write_control_with(DdcControl::ColorTemperature, 8,
+            |_, _| panic!("MC_COLOR_TEMPERATURE is not the VCP preset scale"),
+            |code, value| { vcp_calls += 1; assert_eq!((code, value), (0x14, 8)); Ok(()) });
+        assert_eq!(vcp_calls, 1);
+        assert_eq!(result, Ok("dxva2-vcp"));
+    }
 
     #[test]
     fn error_states_are_not_conflated_with_unsupported() {

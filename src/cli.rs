@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::config::value::percent_to_native;
+
 use crate::discovery::{self, DiscoveryFailure};
 use crate::logging::{self, Level};
 use crate::model::{CapabilitiesReport, ControlEvidence, MonitorListReport, Reading};
@@ -67,7 +67,7 @@ fn help_text() -> String {
          \x20 profiles list [--json] | profiles validate | profiles open\n\
          \x20 profile apply <id> (--monitor <id> | --all-selected) [--wait] | profile next --monitor <id>\n\
          \x20 settings get [key] [--json] | settings set <key> <value> | settings open\n\
-         \x20 startup status | repository open | icons list\n\
+         \x20 startup status [--json] | startup remove | repository open | icons list\n\
          \n\
          General:\n\
          \x20 --config-dir <path>   use one data root instead of AppData; must be writable\n\
@@ -75,13 +75,14 @@ fn help_text() -> String {
          \x20 --help, -h            print this help\n\
          \n\
          Implemented: storage resolution and copy-only migration, monitor discovery, brightness and\n\
-         contrast reads and writes, profile parsing and planning, the resident coordinator, the\n\
+         contrast reads and writes, validated colour temperature (color_temperature) presets on VCP 0x14, profile\n\
+         parsing and planning, explicit per-user launch-at-logon registration, the resident coordinator, the\n\
          startup lifecycle, the monitor selection dialog, the zero-profile setup window, one tray\n\
          icon per controlled monitor with a Settings/Exit menu and tooltips, the modeless profile\n\
          flyout, the native settings window with a live left-click selector, and the bounded log.\n\
-         Not implemented in this build: colour temperature and the remaining conditional controls,\n\
-         speaker volume and mute writes, and launch-at-logon registration. A command that needs one\n\
-         of those reports it and exits 2; nothing writes a value it cannot verify.\n\
+         Not implemented in this build: temperature request 0x0C/high-level temperature, RGB gains,\n\
+         color_preset, speaker volume and mute writes. Temperature readback can be unreliable:\n\
+         applied_unverified means sent, not measured success, and returns exit 7.\n\
          Exit codes: 0 success, 2 validation error, 3 daemon unavailable, 4 missing target,\n\
          5 unsupported control, 6 transport or verification failure, 7 partial application.",
         name = PRODUCT_NAME,
@@ -346,19 +347,22 @@ fn select_with_dialog(storage: &StorageContext, remember: bool) -> i32 {
 
 /// Store the confirmed selection, through the coordinator when it is running.
 fn record_selection(storage: &StorageContext, ids: &[String], remember: bool) -> i32 {
-    if crate::runtime::is_running(storage) {
-        return match crate::runtime::request(
-            storage,
-            "monitors.select",
-            json!({"monitor_ids": ids, "remember": remember}),
-        ) {
-            Ok(result) => {
-                emit_json(&result);
-                EXIT_OK
-            }
-            Err(error) => report_client_error(&error),
-        };
+    match crate::runtime::request(storage, "monitors.select", json!({"monitor_ids": ids, "remember": remember})) {
+        Ok(result) => { emit_json(&result); EXIT_OK }
+        Err(crate::runtime::ClientError::NotRunning) => standalone_storage_write(|| save_selection_offline(storage, ids, remember)),
+        Err(error) => report_client_error(&error),
     }
+}
+
+/// File and registration transactions (including rollback) share hardware session ownership.
+fn standalone_storage_write(operation: impl FnOnce() -> i32) -> i32 {
+    match crate::runtime::exclusive_writer(|| Ok(operation())) {
+        Ok(code) => code,
+        Err(error) => report_client_error(&error),
+    }
+}
+
+fn save_selection_offline(storage: &StorageContext, ids: &[String], remember: bool) -> i32 {
     // No coordinator: write the two settings fields and leave everything else exactly as it is.
     let mut settings = match crate::config::settings::load(&storage.settings_file()) {
         Ok(settings) => settings,
@@ -483,6 +487,14 @@ fn handle_profiles(args: &[String], storage: &StorageContext) -> i32 {
 }
 
 fn handle_settings(args: &[String], storage: &StorageContext) -> i32 {
+    handle_settings_with_startup(args, storage, crate::startup::update_setting)
+}
+
+fn handle_settings_with_startup(
+    args: &[String],
+    storage: &StorageContext,
+    update_startup: impl Fn(&StorageContext, &str, &str) -> Result<(), String>,
+) -> i32 {
     // `settings window` opens the running instance's settings window; every other form is a key.
     if args.first().map(String::as_str) == Some("window") {
         if args.len() > 1 {
@@ -569,7 +581,7 @@ fn handle_settings(args: &[String], storage: &StorageContext) -> i32 {
                     emit_json(&result);
                     EXIT_OK
                 }
-                Err(crate::runtime::ClientError::NotRunning) => {
+                Err(crate::runtime::ClientError::NotRunning) => standalone_storage_write(|| {
                     let text = std::fs::read_to_string(&path).unwrap_or_default();
                     match crate::config::settings::set_key(&path, &text, key, value) {
                         Ok(updated) => {
@@ -580,8 +592,14 @@ fn handle_settings(args: &[String], storage: &StorageContext) -> i32 {
                                     return EXIT_USAGE;
                                 }
                             };
-                            if let Err(error) = crate::config::settings::save(&path, &parsed) {
-                                output::error_line(&format!("{}: {}", PRODUCT_NAME, error.render()));
+                            let saved = if key == "startup.launch_at_login" {
+                                update_startup(storage, &text, &updated)
+                            } else {
+                                crate::config::settings::replace_text(&path, &text, &updated).map_err(|error| error.render())
+                            };
+                            let _ = parsed;
+                            if let Err(error) = saved {
+                                output::error_line(&format!("{}: {}", PRODUCT_NAME, error));
                                 return EXIT_TRANSPORT;
                             }
                             output::line(&format!("{key} updated"));
@@ -592,7 +610,7 @@ fn handle_settings(args: &[String], storage: &StorageContext) -> i32 {
                             EXIT_USAGE
                         }
                     }
-                }
+                }),
                 Err(error) => report_client_error(&error),
             }
         }
@@ -719,6 +737,15 @@ fn handle_profile(args: &[String], storage: &StorageContext) -> i32 {
     }
 }
 
+fn apply_field_detail(field: &serde_json::Value) -> String {
+    if let Some(error) = field.get("error") {
+        if let (Some(kind), Some(message)) = (error.get("kind").and_then(serde_json::Value::as_str), error.get("message").and_then(serde_json::Value::as_str)) {
+            return format!("{kind}: {message}");
+        }
+    }
+    field.get("reason").or_else(|| field.get("state")).and_then(serde_json::Value::as_str).unwrap_or("").to_string()
+}
+
 /// Print an apply result and map its status to an exit code.
 pub(crate) fn report_apply(result: &serde_json::Value, json_output: bool) -> i32 {
     let status = result
@@ -766,11 +793,7 @@ pub(crate) fn report_apply(result: &serde_json::Value, json_output: bool) -> i32
                     .get("status")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                let detail = field
-                    .get("reason")
-                    .or_else(|| field.get("state"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                let detail = apply_field_detail(field);
                 output::line(&format!("  {control:<20} {field_status} {detail}"));
             }
         }
@@ -778,7 +801,7 @@ pub(crate) fn report_apply(result: &serde_json::Value, json_output: bool) -> i32
 
     match status {
         "applied" => EXIT_OK,
-        "partial" => EXIT_PARTIAL,
+        "partial" | "applied_unverified" => EXIT_PARTIAL,
         // A result that applied nothing still carries a typed cause: an unsupported or unwritable
         // control is exit 5, an outcome-unknown or broken path is exit 6, a bad value is exit 2.
         _ => match cause {
@@ -790,14 +813,38 @@ pub(crate) fn report_apply(result: &serde_json::Value, json_output: bool) -> i32
 }
 
 fn handle_startup(args: &[String], storage: &StorageContext) -> i32 {
+    handle_startup_with_remove(args, storage, crate::startup::remove_registration)
+}
+
+fn handle_startup_with_remove(
+    args: &[String],
+    storage: &StorageContext,
+    remove: impl FnOnce(&StorageContext) -> Result<bool, String>,
+) -> i32 {
     match args.first().map(String::as_str) {
-        Some("status") => match crate::runtime::request(storage, "startup.status", json!(null)) {
+        Some("remove") if args.len() == 1 => {
+            let result = match crate::runtime::request(storage, "startup.remove", serde_json::Value::Null) {
+                Err(crate::runtime::ClientError::NotRunning) => crate::runtime::exclusive_writer(|| {
+                    remove(storage).map(|removed| json!({"removed": removed})).map_err(crate::runtime::ClientError::Channel)
+                }),
+                other => other,
+            };
+            match result {
+                Ok(result) => { emit_json(&result); EXIT_OK },
+                Err(error) => report_client_error(&error),
+            }
+        },
+        Some("status") => {
+            if args[1..].iter().any(|arg| arg != "--json") {
+                return usage_error("startup status: only --json is accepted");
+            }
+            match crate::startup::status(storage) {
             Ok(result) => {
                 emit_json(&result);
                 EXIT_OK
             }
-            Err(error) => report_client_error(&error),
-        },
+            Err(error) => usage_error(&error),
+        }},
         Some(other) => usage_error(&format!("startup: unknown subcommand: {other}")),
         None => usage_error("startup: expected 'status'"),
     }
@@ -857,7 +904,22 @@ fn handle_data(args: &[String], storage: &StorageContext) -> i32 {
     let Some(roots) = crate::storage::appdata_roots() else {
         return usage_error("data migrate: the AppData known folders are unavailable");
     };
-    run_data(args, storage, &roots)
+    run_data_owned(args, storage, &roots)
+}
+
+/// Run migration while holding the same per-session ownership as every other offline mutation.
+///
+/// A missing coordinator is not permission to copy configuration or record a migration decision
+/// while another process is still acquiring the hardware-session lock.
+fn run_data_owned(
+    args: &[String],
+    storage: &StorageContext,
+    roots: &crate::storage::AppDataRoots,
+) -> i32 {
+    match crate::runtime::exclusive_writer(|| Ok(run_data(args, storage, roots))) {
+        Ok(code) => code,
+        Err(error) => report_client_error(&error),
+    }
 }
 
 /// The migration command with its source roots supplied explicitly, so the whole command surface
@@ -1036,11 +1098,7 @@ fn handle_repository(args: &[String]) -> i32 {
 
 /// Controls reachable from the command line without a profile.
 fn control_from_name(name: &str) -> Option<&'static str> {
-    match name {
-        "brightness" => Some("brightness"),
-        "contrast" => Some("contrast"),
-        _ => None,
-    }
+    crate::plan::Control::executable(name).map(crate::plan::Control::name)
 }
 
 fn tray_executable() -> Result<PathBuf, String> {
@@ -1107,7 +1165,7 @@ fn handle_get(args: &[String], storage: &StorageContext) -> i32 {
                 Some(name) => control = Some(name),
                 None => {
                     return usage_error(&format!(
-                        "get: `{other}` is not a readable control; brightness and contrast exist"
+                        "get: `{other}` has no readable control path in this build"
                     ))
                 }
             },
@@ -1233,7 +1291,7 @@ fn handle_set(args: &[String], storage: &StorageContext) -> i32 {
                 Some(name) => control = Some(name),
                 None => {
                     return usage_error(&format!(
-                        "set: `{other}` is not a writable control; brightness and contrast exist"
+                        "set: `{other}` has no writable control path in this build"
                     ))
                 }
             },
@@ -1258,7 +1316,7 @@ fn handle_set(args: &[String], storage: &StorageContext) -> i32 {
 
     // A resident coordinator owns the hardware: route the write through it when it exists.
     let unit = if raw { "native" } else { "percent" };
-    match crate::runtime::request(storage, 
+    match crate::runtime::write_request(storage,
         "parameters.set",
         json!({"monitor": monitor, "control": control, "value": value, "unit": unit}),
     ) {
@@ -1291,93 +1349,7 @@ fn handle_set(args: &[String], storage: &StorageContext) -> i32 {
             }
             return EXIT_OK;
         }
-        Err(crate::runtime::ClientError::NotRunning) => {}
-        Err(error) => return report_client_error(&error),
-    }
-
-    let mut supervisor = match open_supervisor() {
-        Ok(supervisor) => supervisor,
-        Err(reason) => return usage_error(&reason),
-    };
-
-    // Read first: a percentage needs the device's own range, and the range must not be assumed.
-    let reading = match supervisor.request("read", json!({"monitor": monitor, "control": control})) {
-        Ok(result) => result,
-        Err(error) => return report_supervisor_error(&error),
-    };
-    let minimum = reading.get("minimum").and_then(serde_json::Value::as_u64);
-    let maximum = reading.get("maximum").and_then(serde_json::Value::as_u64).unwrap_or(0);
-
-    let target = if raw {
-        if let Some(maximum) = reading.get("maximum").and_then(serde_json::Value::as_u64) {
-            let minimum = minimum.unwrap_or(0);
-            if value < minimum || value > maximum {
-                return usage_error(&format!(
-                    "set: native value {value} is outside the reported range {minimum}..={maximum}; nothing was written"
-                ));
-            }
-        }
-        value
-    } else {
-        if value > 100 {
-            return usage_error(&format!(
-                "set: {value} is not a percentage; percentages range 0..=100, use --raw for a native value"
-            ));
-        }
-        match minimum {
-            Some(minimum) => percent_to_native(value as u32, minimum, maximum),
-            None => {
-                return usage_error(
-                    "set: the display reported no minimum for this control, so a percentage cannot be mapped; use --raw",
-                )
-            }
-        }
-    };
-
-    match supervisor.request(
-        "write",
-        json!({"monitor": monitor, "control": control, "value": target}),
-    ) {
-        Ok(result) => {
-            let observed = result
-                .get("observed")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(u64::MAX);
-            let backend = result
-                .get("write_backend")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown");
-
-            if json_output {
-                emit_json(&json!({
-                    "monitor": monitor,
-                    "control": control,
-                    "requested": value,
-                    "unit": if raw { "native" } else { "percent" },
-                    "native_target": target,
-                    "observed": observed,
-                    "verified": observed == target,
-                    "backend": backend,
-                    "waited": wait,
-                }));
-            }
-
-            if observed == target {
-                if !json_output {
-                    output::line(&format!(
-                        "{control} set to {target} and verified by readback ({backend})"
-                    ));
-                }
-                EXIT_OK
-            } else {
-                output::error_line(&format!(
-                    "{}: {control} readback mismatch: wrote {target}, device reports {observed}",
-                    PRODUCT_NAME
-                ));
-                EXIT_TRANSPORT
-            }
-        }
-        Err(error) => report_supervisor_error(&error),
+        Err(error) => report_client_error(&error),
     }
 }
 
@@ -1703,7 +1675,7 @@ fn monitors_validate_value(args: &[String], storage: &StorageContext) -> i32 {
                 Some(name) => parameter = Some(name),
                 None => {
                     return usage_error(&format!(
-                        "monitors validate-value: `{other}` has no supervised validation path in this build; brightness and contrast exist"
+                        "monitors validate-value: `{other}` has no supervised validation path in this build"
                     ))
                 }
             },
@@ -1736,11 +1708,8 @@ fn monitors_validate_value(args: &[String], storage: &StorageContext) -> i32 {
     }
 
     // The code must be the one this control actually uses; no arbitrary VCP access exists.
-    let expected = match parameter {
-        "brightness" => 0x10u64,
-        "contrast" => 0x12u64,
-        _ => 0,
-    };
+    let expected = crate::plan::Control::executable(parameter)
+        .and_then(crate::plan::Control::executable_vcp).expect("executable control") as u64;
     if let Some(code) = vcp {
         if code != expected {
             output::error_line(&format!(
@@ -1758,6 +1727,7 @@ fn monitors_validate_value(args: &[String], storage: &StorageContext) -> i32 {
             "control": parameter,
             "value": value,
             "confirm_write": true,
+            "vcp": vcp.unwrap_or(expected),
         }),
     ) {
         Ok(result) => {
@@ -1881,6 +1851,107 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn direct_cli_preserves_capabilities_transport_failures_as_exit_six() {
+        use crate::transport::{Transport, FakeTransport, TransportError, ControlReading, MonitorSummary, WriteOutcome};
+        use std::sync::{Arc, Mutex};
+        struct FailedCapabilities { inner: FakeTransport, error: TransportError }
+        impl Transport for FailedCapabilities {
+            fn monitors(&mut self) -> Result<Vec<MonitorSummary>, TransportError> { self.inner.monitors() }
+            fn read(&mut self, id: &str, control: &str) -> Result<ControlReading, TransportError> { self.inner.read(id, control) }
+            fn write(&mut self, id: &str, control: &str, value: u64) -> Result<WriteOutcome, TransportError> { self.inner.write(id, control, value) }
+            fn capabilities(&mut self, _: &str) -> Result<Option<String>, TransportError> { Err(self.error.clone()) }
+        }
+        let (storage, base) = fresh("cli-capabilities-errors");
+        for error in [TransportError::Timeout("capabilities timed out".into()), TransportError::Protocol("malformed capabilities".into()), TransportError::Transport("capabilities connection failed".into())] {
+            crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("cli-capabilities-error"), || {
+                let endpoint = crate::pipe::local_endpoint().unwrap();
+                let (_owner, exists) = crate::instance::InstanceLock::acquire(&endpoint).unwrap();
+                assert!(!exists);
+                let connection = crate::pipe::ServerConnection::create(&endpoint, true).unwrap();
+                let coordinator = Arc::new(Mutex::new(crate::coordinator::Coordinator::new(FailedCapabilities { inner: FakeTransport::with_monitor("mon-a", "Panel"), error }, crate::config::Settings::default(), crate::config::ProfileRegistry::default(), storage.settings_file()).with_storage(storage.clone())));
+                let server_coordinator = Arc::clone(&coordinator);
+                let server = std::thread::spawn(move || {
+                    connection.connect().unwrap();
+                    crate::daemon::handle_connection(connection, server_coordinator);
+                });
+                assert_eq!(handle_set(&argv(&["color_temperature", "8", "--raw", "--monitor", "mon-a"]), &storage), EXIT_TRANSPORT);
+                server.join().unwrap();
+                let coordinator = Arc::try_unwrap(coordinator).ok().unwrap().into_inner().unwrap();
+                assert!(coordinator.into_transport().inner.writes.is_empty());
+            });
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn offline_settings_refuse_an_owner_before_its_pipe_appears() {
+        let (storage, base) = fresh("settings-owner-no-pipe");
+        std::fs::create_dir_all(storage.root()).unwrap();
+        let before = "schema_version = 1\n[tray]\nleft_click = \"cycle\"\n";
+        std::fs::write(storage.settings_file(), before).unwrap();
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("settings-owner"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (_owner, exists) = crate::instance::InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            assert_eq!(handle_settings(&argv(&["set", "tray.left_click", "flyout"]), &storage), EXIT_TRANSPORT);
+            assert_eq!(std::fs::read_to_string(storage.settings_file()).unwrap(), before);
+            // Inject the registry boundary so a future ownership regression cannot edit real Run.
+            let registration = std::cell::Cell::new(Some("fixture command"));
+            let calls = std::cell::Cell::new(0);
+            assert_eq!(handle_settings_with_startup(&argv(&["set", "startup.launch_at_login", "true"]), &storage, |_, _, _| {
+                calls.set(calls.get() + 1);
+                registration.set(Some("changed command"));
+                Ok(())
+            }), EXIT_TRANSPORT);
+            assert_eq!(handle_startup_with_remove(&argv(&["remove"]), &storage, |_| {
+                calls.set(calls.get() + 1);
+                registration.set(None);
+                Ok(true)
+            }), EXIT_TRANSPORT);
+            assert_eq!(calls.get(), 0);
+            assert_eq!(registration.get(), Some("fixture command"));
+            assert_eq!(std::fs::read_to_string(storage.settings_file()).unwrap(), before);
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn offline_startup_keeps_ownership_through_failed_registration_rollback() {
+        let (storage, base) = fresh("startup-rollback-ownership");
+        std::fs::create_dir_all(storage.root()).unwrap();
+        let before = "schema_version = 1\n[startup]\nlaunch_at_login = false\n";
+        std::fs::write(storage.settings_file(), before).unwrap();
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("startup-rollback-owner"), || {
+            let registration = std::cell::Cell::new("old fixture command");
+            let code = handle_settings_with_startup(&argv(&["set", "startup.launch_at_login", "true"]), &storage, |_, _, _| {
+                registration.set("new fixture command");
+                assert!(crate::runtime::exclusive_writer(|| Ok(())).is_err(), "registry update must still own the session");
+                registration.set("old fixture command");
+                assert!(crate::runtime::exclusive_writer(|| Ok(())).is_err(), "rollback must still own the session");
+                Err("fixture transaction refused; registration restored".into())
+            });
+            assert_eq!(code, EXIT_TRANSPORT);
+            assert_eq!(registration.get(), "old fixture command");
+            assert_eq!(std::fs::read_to_string(storage.settings_file()).unwrap(), before);
+            assert!(crate::runtime::exclusive_writer(|| Ok(())).is_ok());
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn offline_selection_refuses_an_owner_before_its_pipe_appears() {
+        let (storage, base) = fresh("selection-owner-no-pipe");
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("selection-owner"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (_owner, exists) = crate::instance::InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            assert_eq!(record_selection(&storage, &["mon-a".into()], true), EXIT_TRANSPORT);
+            assert!(!storage.settings_file().exists());
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// One isolated data root for the whole test binary.
     ///
     /// No test may read, write or depend on the developer's real AppData directory, and no test may
@@ -1984,6 +2055,14 @@ mod tests {
     }
 
     #[test]
+    fn startup_registration_status_is_available_without_a_coordinator() {
+        let storage = crate::storage::StorageContext::for_test(&std::env::temp_dir().join(format!("broiler-startup-offline-{}", std::process::id())));
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("startup-offline"), || {
+            assert_eq!(handle_startup(&argv(&["status", "--json"]), &storage), EXIT_OK);
+        });
+    }
+
+    #[test]
     fn daemon_only_commands_report_the_unavailable_exit_code_without_a_coordinator() {
         // No coordinator runs in the test process, so these must be exit 3 and never touch hardware.
         assert_eq!(dispatch_console(&argv(&["reload"])), EXIT_DAEMON_UNAVAILABLE);
@@ -1991,10 +2070,7 @@ mod tests {
             dispatch_console(&argv(&["profile", "apply", "day", "--monitor", "mon-a"])),
             EXIT_DAEMON_UNAVAILABLE
         );
-        assert_eq!(
-            dispatch_console(&argv(&["startup", "status"])),
-            EXIT_DAEMON_UNAVAILABLE
-        );
+
     }
 
     #[test]
@@ -2019,6 +2095,25 @@ mod tests {
     fn unknown_command_is_a_usage_error() {
         assert_eq!(dispatch_console(&argv(&["frobnicate"])), EXIT_USAGE);
         assert_eq!(dispatch_tray(&argv(&["--frobnicate"])), EXIT_USAGE);
+    }
+
+    #[test]
+    fn apply_field_feedback_keeps_typed_error_and_unknown_outcome() {
+        let field = json!({"state":"timeout", "error":{"kind":"timeout", "message":"write response lost; outcome unknown"}});
+        assert_eq!(apply_field_detail(&field), "timeout: write response lost; outcome unknown");
+    }
+
+    #[test]
+    fn an_unverified_apply_is_not_misreported_as_not_applied() {
+        assert_eq!(report_apply(&json!({"profile":"warm", "status":"applied_unverified", "monitors":[]}), true), EXIT_PARTIAL);
+    }
+
+    #[test]
+    fn help_names_temperature_presets_and_launch_at_logon_registration() {
+        let text = help_text();
+        assert!(!text.contains("Not implemented in this build: colour temperature"));
+        assert!(text.contains("0x14"));
+        assert!(text.contains("startup remove"));
     }
 
     #[test]
@@ -2071,7 +2166,7 @@ mod tests {
         .expect("settings");
 
         assert_eq!(
-            record_selection(&storage, &[String::from("mon-a"), String::from("mon-b")], true),
+            crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("select-record"), || record_selection(&storage, &[String::from("mon-a"), String::from("mon-b")], true)),
             EXIT_OK
         );
 
@@ -2097,7 +2192,7 @@ mod tests {
         )
         .expect("settings");
 
-        assert_eq!(record_selection(&storage, &[], true), EXIT_OK);
+        assert_eq!(crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("select-empty"), || record_selection(&storage, &[], true)), EXIT_OK);
         let settings = crate::config::settings::load(&storage.settings_file()).expect("reload");
         assert!(settings.monitor_ids.is_empty());
         let _ = std::fs::remove_dir_all(base);
@@ -2239,6 +2334,27 @@ mod tests {
         assert!(!fixture.storage.settings_file().exists());
         let record = crate::migrate::recorded_decision(&fixture.storage).expect("record");
         assert_eq!(record.appdata_import, "declined");
+    }
+
+    #[test]
+    fn offline_data_migration_refuses_an_owner_before_it_touches_the_destination() {
+        let fixture = migration("owner");
+        fixture.source_file("settings.toml", "schema_version = 1\n");
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("data-owner"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (_owner, exists) = crate::instance::InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            assert_eq!(
+                run_data_owned(
+                    &argv(&["migrate", "--from-appdata"]),
+                    &fixture.storage,
+                    &fixture.roots,
+                ),
+                EXIT_TRANSPORT
+            );
+            assert!(!fixture.storage.settings_file().exists());
+            assert!(!crate::migrate::recorded_decision(&fixture.storage).is_some());
+        });
     }
 
     #[test]

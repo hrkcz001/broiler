@@ -26,15 +26,13 @@ use crate::transport::{ControlReading, MonitorSummary, Transport, TransportError
 /// The planner knows every control in the registry; this list is the narrower set the current
 /// backend can actually send. A requested control outside it is reported as `not_implemented`
 /// rather than silently dropped or misrepresented as a device limitation.
-const WRITE_PATH_CONTROLS: &[&str] = &["brightness", "contrast", "color_temperature"];
-
 fn build_writes(control: &str) -> bool {
-    WRITE_PATH_CONTROLS.contains(&control)
+    plan::Control::executable(control).is_some()
 }
 
 /// Controls this build can read. Everything else a profile requests is recorded as unavailable for
 /// observation, which makes a candidate containing it unverified instead of silently ignored.
-const READABLE_CONTROLS: &[&str] = &["brightness", "contrast", "color_temperature"];
+
 
 /// Controls a profile requests that this build cannot write at all.
 fn unimplemented_controls(profile: &Profile) -> Vec<&'static str> {
@@ -162,14 +160,8 @@ fn string_param(params: &Value, key: &str) -> Result<String, Failure> {
 
 fn control_param(params: &Value) -> Result<&'static str, Failure> {
     let control = string_param(params, "control")?;
-    match control.as_str() {
-        "brightness" => Ok("brightness"),
-        "contrast" => Ok("contrast"),
-        other => Err(Failure::new(
-            "unsupported",
-            format!("`{other}` is not a coordinator control in this build; brightness and contrast exist"),
-        )),
-    }
+    plan::Control::executable(&control).map(plan::Control::name).ok_or_else(||
+        Failure::new("unsupported", format!("`{control}` has no executable control path in this build")))
 }
 
 fn reading_json(reading: &ControlReading) -> Value {
@@ -194,6 +186,11 @@ pub struct CachedReading {
 pub struct Coordinator<T: Transport> {
     transport: T,
     settings: Settings,
+    /// Live choice is independent of persistence. Some(empty) means no monitors, never all.
+    active_selection: Option<Vec<String>>,
+    /// Callback identities are never recycled during this process, even after reselection.
+    ui_targets: Vec<(usize, String, String)>,
+    next_ui_target: usize,
     registry: ProfileRegistry,
     settings_path: PathBuf,
     profiles_dir: Option<PathBuf>,
@@ -208,6 +205,9 @@ pub struct Coordinator<T: Transport> {
     readings: std::collections::HashMap<(String, String), CachedReading>,
     /// Monitors whose user-visible state changed since the last publication.
     dirty: Vec<String>,
+    /// Selection publications are meaningful even when there are no monitor IDs to mark dirty.
+    selection_dirty: bool,
+
     /// What the last command published, so a caller can see that a change was announced rather than
     /// applied silently. Production reads it only for the log; a test asserts on it.
     last_published: Vec<String>,
@@ -240,22 +240,47 @@ impl<T: Transport> Coordinator<T> {
     /// every present monitor is controlled. One implementation, because the pipe answers `ui.flyout`
     /// with slot indices that must match the icons.
     pub fn resident_targets(&mut self) -> Vec<String> {
-        let present: Vec<String> = self
-            .transport
-            .monitors()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|monitor| monitor.id)
-            .collect();
-        if self.settings.monitor_ids.is_empty() {
-            return present;
-        }
-        self.settings
-            .monitor_ids
+        let observed = self.transport.monitors();
+        self.update_resident_targets(observed)
+    }
+
+    fn update_resident_targets(&mut self, observed: Result<Vec<crate::transport::MonitorSummary>, crate::transport::TransportError>) -> Vec<String> {
+        let summaries = match observed {
+            Ok(summaries) => summaries,
+            Err(error) => {
+                crate::log_error!("monitor enumeration unavailable; retaining tray membership: {error:?}");
+                return self.ui_targets.iter().map(|(_, id, _)| id.clone()).collect();
+            }
+        };
+        let present: Vec<String> = summaries.iter().map(|monitor| monitor.id.clone()).collect();
+        let selected = self.active_selection.as_ref().unwrap_or(&self.settings.monitor_ids);
+        let targets = if self.active_selection.is_none() && selected.is_empty() {
+            present
+        } else { selected
             .iter()
             .filter(|id| present.iter().any(|seen| seen == *id))
             .cloned()
-            .collect()
+            .collect() };
+        if !self.ui_targets.iter().map(|(_, id, _)| id).eq(targets.iter()) {
+            self.selection_dirty = true;
+            self.ui_targets = targets.iter().map(|id| {
+                let token = self.next_ui_target;
+                self.next_ui_target = self.next_ui_target.checked_add(1).expect("UI identity exhausted");
+                let name = summaries.iter().find(|monitor| &monitor.id == id)
+                    .map(|monitor| monitor.friendly_name.clone()).unwrap_or_else(|| id.clone());
+                (token, id.clone(), name)
+            }).collect();
+        }
+        targets
+    }
+
+    /// Cached selection only: safe for nonblocking UI callbacks; never probes the transport.
+    pub fn ui_targets_snapshot(&self) -> &[(usize, String, String)] {
+        &self.ui_targets
+    }
+
+    pub fn ui_target(&self, token: usize) -> Option<&str> {
+        self.ui_targets.iter().find(|(seen, _, _)| *seen == token).map(|(_, id, _)| id.as_str())
     }
 
     pub fn new(transport: T, settings: Settings, registry: ProfileRegistry, settings_path: PathBuf) -> Coordinator<T> {
@@ -265,9 +290,14 @@ impl<T: Transport> Coordinator<T> {
             registry,
             settings_path,
             profiles_dir: None,
+            active_selection: None,
+            ui_targets: Vec::new(),
+            next_ui_target: 0,
             last_applied: std::collections::HashMap::new(),
             readings: std::collections::HashMap::new(),
             dirty: Vec::new(),
+            selection_dirty: false,
+
             last_published: Vec::new(),
             current: std::collections::HashMap::new(),
             state: crate::state::State::default(),
@@ -375,15 +405,16 @@ impl<T: Transport> Coordinator<T> {
         // from a snapshot of another connection generation.
         if let Ok(present) = self.transport.monitors() {
             let present: Vec<String> = present.into_iter().map(|monitor| monitor.id).collect();
-            self.current
-                .retain(|monitor, _| present.contains(monitor) || monitors.contains(monitor));
+            self.current.retain(|monitor, _| present.contains(monitor));
+            self.last_applied.retain(|monitor, _| present.contains(monitor));
+            self.readings.retain(|(monitor, _), _| present.contains(monitor));
         }
         let controls = self.requested_controls();
         let mut observed: Vec<String> = Vec::new();
         for monitor in monitors {
             let mut evidence = Evidence::new(monitor, &crate::clock::iso_local());
             for control in &controls {
-                if !READABLE_CONTROLS.contains(control) {
+                if !build_writes(control) {
                     evidence.record(
                         control,
                         Observed::Unavailable(format!(
@@ -527,7 +558,8 @@ impl<T: Transport> Coordinator<T> {
     /// announced rather than applied silently.
     pub fn publish_pending(&mut self) -> Vec<String> {
         let changed = std::mem::take(&mut self.dirty);
-        if changed.is_empty() || self.ui_window == 0 {
+        let selection_changed = std::mem::take(&mut self.selection_dirty);
+        if (changed.is_empty() && !selection_changed) || self.ui_window == 0 {
             return changed;
         }
         unsafe {
@@ -563,13 +595,25 @@ impl<T: Transport> Coordinator<T> {
         control: &str,
         value: ControlValue,
     ) -> Result<Value, Failure> {
+        let executable = plan::Control::executable(control)
+            .ok_or_else(|| invalid("this control has no executable write path"))?;
         let reading = self
             .transport
             .read(monitor, control)
             .map_err(transport_failure)?;
         self.remember_reading(monitor, control, &reading);
 
-        let native = match value {
+        let native = if executable == plan::Control::ColorTemperature {
+            let ControlValue::Native(native) = value else {
+                return Err(invalid("color_temperature is an enumerated 0x14 preset; use a native value, not percent"));
+            };
+            let metadata = self.read_metadata(monitor, &[control]).map_err(transport_failure)?;
+            crate::config::value::resolve(ControlValue::Native(native), &metadata.color_preset)
+                .map_err(|error| match error {
+                    crate::config::value::ResolveError::Unsupported => Failure::new("unsupported", format!("color_temperature: {error}; nothing was written")),
+                    _ => invalid(format!("color_temperature: {error}; nothing was written")),
+                })?
+        } else { match value {
             ControlValue::Percent(percent) => {
                 let (Some(minimum), Some(maximum)) = (reading.minimum, reading.maximum) else {
                     return Err(invalid(
@@ -591,8 +635,12 @@ impl<T: Transport> Coordinator<T> {
                 }
                 native
             }
-        };
+        }};
 
+        // Invalidate before sending: even an error can mean the write reached the monitor.
+        self.note_unverified(monitor, "a direct write was attempted; its outcome is not yet verified");
+        self.readings.retain(|(id, _), _| id != monitor);
+        self.mark_changed(std::slice::from_ref(&monitor.to_string()));
         let outcome = self
             .transport
             .write(monitor, control, native)
@@ -648,10 +696,6 @@ impl<T: Transport> Coordinator<T> {
         }))
     }
 
-    fn persist_settings(&mut self) -> Result<(), Failure> {
-        crate::config::settings::save(&self.settings_path, &self.settings)
-            .map_err(|error| Failure::new("io_error", error.render()))
-    }
 
     /// The transport back, so a test can inspect what the coordinator did to it.
     #[cfg(test)]
@@ -679,13 +723,19 @@ impl<T: Transport> Coordinator<T> {
             .into_iter()
             .map(|monitor| monitor.id)
             .collect();
+        let mut live = self.settings.clone();
+        if let Some(selection) = &self.active_selection { live.monitor_ids = selection.clone(); }
         let state = crate::lifecycle::StartupState {
             monitors: &monitors,
             registry: Ok(&self.registry),
-            settings: &self.settings,
-            selection_confirmed_empty: false,
+            settings: &live,
+            selection_confirmed_empty: self.active_selection.as_ref().is_some_and(Vec::is_empty),
         };
-        Ok(crate::lifecycle::decide(&state))
+        let outcome = crate::lifecycle::decide(&state);
+        if self.active_selection.is_none() && !outcome.targets().is_empty() {
+            self.active_selection = Some(outcome.targets().to_vec());
+        }
+        Ok(outcome)
     }
 
     /// Which monitors a profile command targets. Broadcasts are never implicit.
@@ -695,12 +745,13 @@ impl<T: Transport> Coordinator<T> {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            if self.settings.monitor_ids.is_empty() {
+            let selected = self.active_selection.as_ref().unwrap_or(&self.settings.monitor_ids);
+            if selected.is_empty() {
                 return Err(invalid(
                     "all_selected was requested but the controlled set is empty",
                 ));
             }
-            return Ok(self.settings.monitor_ids.clone());
+            return Ok(selected.clone());
         }
         if let Some(monitor) = params.get("monitor").and_then(Value::as_str) {
             return Ok(vec![monitor.to_string()]);
@@ -755,13 +806,52 @@ impl<T: Transport> Coordinator<T> {
             match *control {
                 "brightness" => metadata.brightness = support,
                 "contrast" => metadata.contrast = support,
+                "color_temperature" => metadata.color_preset = support,
                 _ => {}
             }
         }
-        if controls.iter().any(|control| *control == "color_temperature") {
+        if controls.iter().any(|control| *control == "color_temperature")
+            && metadata.color_preset != DeviceValueSupport::Unsupported {
+            // Unknown is not a validated set. The general raw resolver permits unknown metadata,
+            // but preset writes may only use values the panel explicitly advertises.
+
             // The preset table comes from the display itself. Without it a native 0x14 value cannot be
             // validated, and writing one would be a guess about what the number means on this panel.
-            if let Ok(Some(raw)) = self.transport.capabilities(monitor) {
+            let raw = match self.transport.capabilities(monitor) {
+                Ok(Some(raw)) => raw,
+                Err(error) => return Err(error),
+                Ok(None) => return Err(TransportError::Protocol("the display supplied no capabilities; preset values could not be validated".into())),
+            };
+            {
+                // The discovery parser is tolerant; write authorization must reject truncated replies.
+                let mut depth = 0usize;
+                for byte in raw.bytes() {
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' if depth > 0 => depth -= 1,
+                        b')' => return Err(TransportError::Protocol("unbalanced capabilities reply".into())),
+                        _ => {}
+                    }
+                }
+                if depth != 0 {
+                    return Err(TransportError::Protocol("truncated capabilities reply".into()));
+                }
+                // The tolerant discovery parser discards junk tokens. A write must not accept a
+                // partially parsed value table as if the display advertised that exact set.
+                let start = raw.find("vcp(").ok_or_else(|| TransportError::Protocol("capabilities supplied no VCP table".into()))?;
+                let mut depth = 1usize;
+                let mut digits = 0usize;
+                for byte in raw.as_bytes()[start + 4..].iter().copied() {
+                    if byte.is_ascii_hexdigit() { digits += 1; continue; }
+                    if digits % 2 != 0 { return Err(TransportError::Protocol("invalid hexadecimal token in capabilities VCP table".into())); }
+                    digits = 0;
+                    match byte {
+                        b'(' => depth += 1,
+                        b')' => { depth -= 1; if depth == 0 { break; } }
+                        byte if byte.is_ascii_whitespace() => {}
+                        _ => return Err(TransportError::Protocol("invalid token in capabilities VCP table".into())),
+                    }
+                }
                 let parsed = crate::caps::parse(&crate::win::ddc::CapabilitiesRaw {
                     declared_length: raw.chars().count() as u32,
                     text: raw,
@@ -772,14 +862,10 @@ impl<T: Transport> Coordinator<T> {
                         values: values.clone(),
                     };
                     metadata.color_temperature.presets = values;
+                } else {
+                    return Err(TransportError::Protocol("capabilities supplied no validated 0x14 preset table; absence is not proof of unsupported hardware".into()));
                 }
-                if let Some(values) = parsed.values_for(crate::config::profile::VCP_COLOR_REQUEST as u8) {
-                    // 0x0C is a plain integer request code, so only its advertised span is useful.
-                    if let (Some(first), Some(last)) = (values.first(), values.last()) {
-                        metadata.color_temperature.request_range =
-                            Some((*first as u64, *last as u64));
-                    }
-                }
+
             }
         }
         Ok(metadata)
@@ -887,11 +973,9 @@ impl<T: Transport> Coordinator<T> {
                         }));
                     }
                     Ok(outcome) if control == "color_temperature" && outcome.native_target != outcome.observed => {
-                        // VCP 0x14 on this panel accepts a preset without reporting which one it is in:
-                        // the write is acknowledged, the readback keeps its old value, and the colour
-                        // visibly changes. Claiming a failed write would be wrong, and claiming a
-                        // verified one would be a lie, so the field is recorded as sent but unverified
-                        // and the rest of the profile still runs.
+                        // The setter acknowledged the request, but the observed value differs.
+                        // This is not evidence that the display changed or cannot report presets.
+                        // Preserve the acknowledged/unverified distinction without claiming success.
                         fields.push(json!({
                             "control": control,
                             "status": "applied_unverified",
@@ -899,7 +983,7 @@ impl<T: Transport> Coordinator<T> {
                             "native": outcome.native_target,
                             "observed": outcome.observed,
                             "backend": outcome.backend,
-                            "reason": "the display does not report which preset it is in; the write was sent",
+                            "reason": format!("the write was acknowledged, but requested preset {} differs from readback {}; unverified", outcome.native_target, outcome.observed),
                         }));
                     }
                     Ok(outcome) => {
@@ -975,10 +1059,10 @@ impl<T: Transport> Coordinator<T> {
                 .count();
             let status = if applied > 0 && not_applied_fields == 0 {
                 "applied"
-            } else if applied > 0 && unverified > 0 && unverified + applied == fields.len() {
-                // Every requested write was sent; at least one simply cannot be read back.
+            } else if unverified > 0 && unverified + applied == fields.len() {
+                // Every requested write was acknowledged; at least one readback did not match.
                 "applied_unverified"
-            } else if applied > 0 {
+            } else if applied + unverified > 0 {
                 "partial"
             } else {
                 "not_applied"
@@ -992,7 +1076,7 @@ impl<T: Transport> Coordinator<T> {
                 self.note_sent(
                     &monitor,
                     &profile,
-                    "every write was sent; one field cannot be read back on this display",
+                    "every write was acknowledged, but at least one readback differed; the profile is unverified",
                 );
             } else {
                 // A partial or failed apply leaves the monitor in an unverified state; an older
@@ -1032,7 +1116,7 @@ impl<T: Transport> Coordinator<T> {
             "applied"
         } else if unverified_targets > 0 && unverified_targets + applied_targets == results.len() {
             "applied_unverified"
-        } else if applied_targets > 0 || partial_targets > 0 {
+        } else if applied_targets > 0 || partial_targets > 0 || unverified_targets > 0 {
             "partial"
         } else {
             "not_applied"
@@ -1191,6 +1275,12 @@ impl<T: Transport> Coordinator<T> {
                 }
                 let targets = self.resident_targets();
                 let requested = params.get("monitor").and_then(Value::as_str);
+                if targets.is_empty() && requested.is_none() {
+                    return Err(Failure::new(
+                        "unknown_monitor",
+                        "this instance controls no monitors",
+                    ));
+                }
                 let slot = match requested {
                     Some(id) => targets.iter().position(|target| target == id).ok_or_else(|| {
                         Failure::new(
@@ -1204,7 +1294,7 @@ impl<T: Transport> Coordinator<T> {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                         self.ui_window as windows_sys::Win32::Foundation::HWND,
                         crate::win::flyout::OPEN,
-                        slot,
+                        self.ui_targets[slot].0,
                         0,
                     );
                 }
@@ -1224,6 +1314,11 @@ impl<T: Transport> Coordinator<T> {
                 "count": self.registry.len(),
                 "profiles": self.registry.profiles().iter().map(|profile| profile.id.clone()).collect::<Vec<String>>(),
             })),
+            "startup.remove" => {
+                let storage = self.storage.as_ref().ok_or_else(|| invalid("startup registration needs a storage context"))?;
+                let removed = crate::startup::remove_registration(storage).map_err(|error| Failure::new("startup_error", error))?;
+                Ok(json!({"removed": removed}))
+            }
             "settings.get" => match params.get("key").and_then(Value::as_str) {
                 None => Ok(settings_json(&self.settings)),
                 Some(key) => settings_value(&self.settings, key)
@@ -1240,8 +1335,14 @@ impl<T: Transport> Coordinator<T> {
                     .map_err(|error| Failure::new("invalid_config", error.render()))?;
                 let parsed = settings::parse(&updated, &self.settings_path)
                     .map_err(|error| Failure::new("invalid_config", error.render()))?;
-                settings::replace_text(&self.settings_path, &original, &updated)
-                    .map_err(|error| Failure::new("invalid_config", error.render()))?;
+                if key == "startup.launch_at_login" {
+                    let storage = self.storage.as_ref().ok_or_else(|| invalid("startup registration needs a storage context"))?;
+                    crate::startup::update_setting(storage, &original, &updated)
+                        .map_err(|error| Failure::new("startup_error", error))?;
+                } else {
+                    settings::replace_text(&self.settings_path, &original, &updated)
+                        .map_err(|error| Failure::new("invalid_config", error.render()))?;
+                }
                 self.settings = parsed;
                 // A setting the tray obeys takes effect now, so the surfaces that show it are told so:
                 // a failed save returns above and never reaches this line.
@@ -1277,14 +1378,18 @@ impl<T: Transport> Coordinator<T> {
                     .get("remember")
                     .and_then(Value::as_bool)
                     .unwrap_or(self.settings.remember);
-                if !remember && !ids.is_empty() {
-                    self.settings.remember = false;
-                    self.settings.monitor_ids = Vec::new();
-                } else {
-                    self.settings.remember = remember;
-                    self.settings.monitor_ids = ids;
-                }
-                self.persist_settings()?;
+                ids.dedup();
+                let mut updated = self.settings.clone();
+                updated.remember = remember;
+                updated.monitor_ids = if remember { ids.clone() } else { Vec::new() };
+                settings::save(&self.settings_path, &updated)
+                    .map_err(|error| Failure::new("invalid_config", error.render()))?;
+                let retired = self.resident_targets();
+                self.settings = updated;
+                self.active_selection = Some(ids);
+                self.selection_dirty = true;
+                self.mark_changed(&retired);
+
                 let targets = self.resident_targets();
                 self.mark_changed(&targets);
                 Ok(json!({
@@ -1375,19 +1480,15 @@ impl<T: Transport> Coordinator<T> {
                         "validate-value performs one supervised write and requires confirm_write",
                     ));
                 }
-                let outcome = self
-                    .transport
-                    .write(&monitor, control, value)
-                    .map_err(transport_failure)?;
-                Ok(json!({
-                    "monitor": monitor,
-                    "control": control,
-                    "native_target": outcome.native_target,
-                    "observed": outcome.observed,
-                    "verified": outcome.verified(),
-                    "backend": outcome.backend,
-                    "evidence": "write_observed",
-                }))
+                if let Some(code) = params.get("vcp") {
+                    let expected = plan::Control::executable(control).and_then(plan::Control::executable_vcp).unwrap();
+                    if code.as_u64() != Some(expected as u64) {
+                        return Err(invalid(format!("{control} is carried by 0x{expected:02X}; nothing was written")));
+                    }
+                }
+                let mut result = self.set(&monitor, control, ControlValue::Native(value))?;
+                result["evidence"] = json!("write_observed");
+                Ok(result)
             }
             "paths.profiles" => Ok(json!({
                 "profiles": self.profiles_dir.as_ref().map(|path| path.display().to_string()),
@@ -1445,6 +1546,58 @@ mod tests {
             ProfileRegistry::default(),
             PathBuf::from("C:\\test\\settings.toml"),
         )
+    }
+
+    struct CapabilitiesFixture {
+        inner: FakeTransport,
+        reply: Result<Option<String>, TransportError>,
+    }
+
+    impl Transport for CapabilitiesFixture {
+        fn monitors(&mut self) -> Result<Vec<MonitorSummary>, TransportError> { self.inner.monitors() }
+        fn read(&mut self, monitor: &str, control: &str) -> Result<ControlReading, TransportError> { self.inner.read(monitor, control) }
+        fn write(&mut self, monitor: &str, control: &str, value: u64) -> Result<crate::transport::WriteOutcome, TransportError> { self.inner.write(monitor, control, value) }
+        fn capabilities(&mut self, _: &str) -> Result<Option<String>, TransportError> { self.reply.clone() }
+    }
+
+    #[test]
+    fn preset_discovery_failures_abort_direct_and_strict_or_skip_profiles() {
+        let directory = scratch("preset-discovery-errors");
+        let cases = [
+            (Err(TransportError::Timeout("capabilities timed out".into())), "timeout"),
+            (Err(TransportError::Transport("capabilities connection lost".into())), "transport_error"),
+            (Err(TransportError::Protocol("bad capabilities response".into())), "protocol_error"),
+            (Err(TransportError::Unsupported("capabilities operation unsupported".into())), "unsupported"),
+            (Ok(Some("(vcp(14(05 08))".into())), "protocol_error"),
+            (Ok(Some("(vcp(14(05 ZZ 08)))".into())), "protocol_error"),
+            (Ok(None), "protocol_error"),
+        ];
+        for (reply, kind) in cases {
+            for policy in [UnsupportedPolicy::Fail, UnsupportedPolicy::Skip] {
+                let transport = CapabilitiesFixture { inner: FakeTransport::with_monitor("mon-a", "Panel"), reply: reply.clone() };
+                let mut coordinator = Coordinator::new(transport, Settings { unsupported: policy, ..Settings::default() }, ProfileRegistry::new(vec![sample_profile("warm", 0, "color_temperature = { vcp = 0x14, raw = 8 }")]).unwrap(), directory.join("settings.toml"));
+                let error = coordinator.set("mon-a", "color_temperature", ControlValue::Native(8)).expect_err("discovery must not authorize a direct write");
+                assert_eq!(error.kind, kind, "direct: {reply:?}");
+                let error = coordinator.handle("profile.apply", &json!({"id":"warm", "monitor":"mon-a"})).expect_err("skip must not hide failed discovery");
+                assert_eq!(error.kind, kind, "profile: {reply:?}");
+                assert!(coordinator.into_transport().inner.writes.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn preset_positive_unsupported_is_distinct_from_missing_capabilities() {
+        let directory = scratch("preset-positive-unsupported");
+        let transport = CapabilitiesFixture { inner: FakeTransport::with_monitor("mon-a", "Panel"), reply: Err(TransportError::Unsupported("capabilities not supported".into())) };
+        let mut coordinator = Coordinator::new(transport, strict(), ProfileRegistry::default(), directory.join("settings.toml"));
+        assert_eq!(coordinator.set("mon-a", "color_temperature", ControlValue::Native(8)).unwrap_err().kind, "unsupported");
+        assert!(coordinator.into_transport().inner.writes.is_empty());
+        let transport = CapabilitiesFixture { inner: FakeTransport::with_monitor("mon-a", "Panel").without_control("mon-a", "color_temperature"), reply: Err(TransportError::Timeout("must not query capabilities after positive absence".into())) };
+        let mut coordinator = Coordinator::new(transport, strict(), ProfileRegistry::new(vec![sample_profile("warm", 0, "color_temperature = { vcp = 0x14, raw = 8 }")]).unwrap(), directory.join("settings.toml"));
+        assert_eq!(coordinator.handle("profile.apply", &json!({"id":"warm", "monitor":"mon-a"})).unwrap_err().kind, "unsupported");
+        assert!(coordinator.into_transport().inner.writes.is_empty());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1539,6 +1692,76 @@ mod tests {
     }
 
     #[test]
+    fn enumeration_failure_does_not_retire_live_tray_membership() {
+        let directory = scratch("enumeration-membership");
+        let mut c = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"), Vec::new(), &directory);
+        assert_eq!(c.resident_targets(), vec!["mon-a"]);
+        let before = c.ui_targets_snapshot().to_vec();
+        c.selection_dirty = false;
+        let retained = c.update_resident_targets(Err(crate::transport::TransportError::Timeout("fixture".into())));
+        assert_eq!(retained, vec!["mon-a"]);
+        assert_eq!(c.ui_targets_snapshot(), before);
+        assert!(!c.selection_dirty);
+        assert_eq!(c.resident_targets(), vec!["mon-a"]);
+        assert_eq!(c.ui_targets_snapshot(), before, "recovery must preserve callback identities");
+        assert!(c.update_resident_targets(Ok(Vec::new())).is_empty());
+        assert!(c.selection_dirty, "confirmed removal must publish even without dirty monitor IDs");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn empty_selection_still_notifies_ui_without_retired_monitors() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, PM_REMOVE};
+        let directory = scratch("empty-selection-notification");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"), Vec::new(), &directory);
+        coordinator.handle("monitors.select", &json!({"monitor_ids": [], "remember": false})).unwrap();
+        let class = crate::win::wide::to_wide("STATIC");
+        let window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!window.is_null());
+        coordinator.set_ui_window(window as isize);
+        coordinator.handle("monitors.select", &json!({"monitor_ids": [], "remember": false})).unwrap();
+        let mut message = unsafe { std::mem::zeroed() };
+        let notified = unsafe { PeekMessageW(&mut message, window, crate::tray::STATE_CHANGED, crate::tray::STATE_CHANGED, PM_REMOVE) };
+        unsafe { DestroyWindow(window); }
+        let _ = std::fs::remove_dir_all(directory);
+        assert_ne!(notified, 0, "empty selection is a publication even without dirty monitor IDs");
+    }
+
+    #[test]
+    fn clearing_selection_publishes_retired_monitors() {
+        let directory = scratch("clear-selection-publication");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"), Vec::new(), &directory);
+        coordinator.handle("monitors.select", &json!({"monitor_ids": ["mon-a"], "remember": false})).unwrap();
+        coordinator.handle("monitors.select", &json!({"monitor_ids": [], "remember": false})).unwrap();
+        assert_eq!(coordinator.last_published(), &[String::from("mon-a")], "retired icons need a publication even when the new selection is empty");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn retired_callback_identity_never_targets_a_replacement() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, PM_REMOVE};
+        let directory = scratch("retired-ui-identity");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "A").add_monitor("mon-b", "B"), Vec::new(), &directory);
+        let class = crate::win::wide::to_wide("STATIC");
+        let window = unsafe { CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!window.is_null());
+        coordinator.set_ui_window(window as isize);
+        let mut tokens = Vec::new();
+        for id in ["mon-a", "mon-b", "mon-a"] {
+            coordinator.handle("monitors.select", &json!({"monitor_ids": [id], "remember": false})).unwrap();
+            coordinator.handle("ui.flyout", &Value::Null).unwrap();
+            let mut message = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { PeekMessageW(&mut message, window, crate::win::flyout::OPEN, crate::win::flyout::OPEN, PM_REMOVE) }, 0);
+            tokens.push(message.wParam);
+        }
+        unsafe { DestroyWindow(window); }
+        let _ = std::fs::remove_dir_all(directory);
+        assert_ne!(tokens[0], tokens[1], "queued work for A must not resolve to B");
+        assert_ne!(tokens[0], tokens[2], "reselecting A must not resurrect old callbacks");
+    }
+
+    #[test]
     fn selecting_a_monitor_persists_only_present_identifiers() {
         let directory = scratch("select");
         let transport = FakeTransport::with_monitor("mon-a", "Panel");
@@ -1562,6 +1785,48 @@ mod tests {
             .expect_err("unknown monitor");
         assert_eq!(error.kind, "unknown_monitor");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn flyout_request_with_no_controlled_monitors_is_rejected() {
+        let directory = scratch("empty-flyout");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"),
+            vec![sample_profile("day", 0, "brightness = 50")], &directory);
+        coordinator.handle("monitors.select", &json!({"monitor_ids": [], "remember": false})).unwrap();
+        // No valid target exists; the command must fail before posting anything to this sentinel.
+        coordinator.set_ui_window(-1);
+        let result = coordinator.handle("ui.flyout", &Value::Null);
+        assert!(matches!(result, Err(ref error) if error.kind == "unknown_monitor"),
+            "an empty selection cannot successfully open a monitor flyout: {result:?}");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn an_unremembered_selection_controls_only_the_confirmed_monitors() {
+        let directory = scratch("session-selection");
+        let transport = FakeTransport::with_monitor("mon-a", "A").add_monitor("mon-b", "B");
+        let mut coordinator = coordinator_with(transport, vec![sample_profile("day", 0, "brightness = 50")], &directory);
+        coordinator.handle("monitors.select", &json!({"monitor_ids":["mon-b", "mon-b"], "remember":false})).unwrap();
+        assert_eq!(coordinator.resident_targets(), vec![String::from("mon-b")]);
+        assert!(coordinator.settings().monitor_ids.is_empty());
+        assert_eq!(coordinator.startup_outcome().unwrap().targets(), &[String::from("mon-b")]);
+        let result = coordinator.handle("profile.apply", &json!({"id":"day", "all_selected":true})).unwrap();
+        assert_eq!(result["monitors"].as_array().unwrap().len(), 1);
+        assert_eq!(result["monitors"][0]["monitor"], "mon-b");
+        coordinator.handle("monitors.select", &json!({"monitor_ids":[], "remember":false})).unwrap();
+        assert!(coordinator.resident_targets().is_empty());
+        assert_eq!(coordinator.startup_outcome().unwrap(), crate::lifecycle::StartupOutcome::ExitEmptySelection);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_new_connection_is_never_implicitly_added_to_the_startup_selection() {
+        let directory = scratch("topology-selection");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "A"), vec![sample_profile("day", 0, "brightness = 50"), sample_profile("night", 10, "brightness = 10")], &directory);
+        coordinator.startup_outcome().unwrap();
+        coordinator.transport = std::mem::take(&mut coordinator.transport).add_monitor("mon-new", "New");
+        assert_eq!(coordinator.resident_targets(), vec![String::from("mon-a")]);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1704,6 +1969,70 @@ color_temperature = { vcp = 0x14, raw = 9 }",
             .expect("third");
         assert_eq!(third["profile"], "day");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn temperature_without_a_validated_preset_table_never_writes() {
+        let directory = scratch("temperature-no-metadata");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"), vec![sample_profile("warm", 0, "color_temperature = { vcp = 0x14, raw = 8 }")], &directory);
+        let error = coordinator.handle("profile.apply", &json!({"id":"warm", "monitor":"mon-a"})).unwrap_err();
+        assert_eq!(error.kind, "protocol_error");
+        assert!(coordinator.handle("parameters.set", &json!({"monitor":"mon-a", "control":"color_temperature", "value":8})).is_err());
+        assert!(coordinator.into_transport().writes.is_empty());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_temperature_only_profile_can_be_sent_but_unverified() {
+        let directory = scratch("temperature-only-unverified");
+        let mut transport = FakeTransport::with_monitor("mon-a", "Panel");
+        transport.capabilities = Some(String::from("(vcp(14(05 08)))"));
+        transport.observe_offset = 1;
+        let mut coordinator = coordinator_with(transport, vec![sample_profile("warm", 0, "color_temperature = { vcp = 0x14, raw = 8 }")], &directory);
+        let result = coordinator.handle("profile.apply", &json!({"id":"warm", "monitor":"mon-a"})).unwrap();
+        assert_eq!(result["status"], "applied_unverified");
+        assert_eq!(coordinator.current("mon-a").profile_id(), Some("warm"));
+        assert!(coordinator.state.applied.is_empty(), "unverified evidence cannot become a history tie-break");
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn supervised_temperature_uses_the_same_allowlist_and_requires_device_metadata() {
+        let directory = scratch("validate-temperature");
+        let mut transport = FakeTransport::with_monitor("mon-a", "Panel");
+        transport.capabilities = Some(String::from("(vcp(10 12 14(05 08)))"));
+        let mut coordinator = coordinator_with(transport, vec![], &directory);
+        let result = coordinator.handle("monitors.validate_value", &json!({
+            "monitor": "mon-a", "control": "color_temperature", "value": 8,
+            "vcp": 0x14, "confirm_write": true,
+        }));
+        assert!(result.is_ok(), "temperature must reach the supported path: {result:?}");
+        assert_eq!(coordinator.into_transport().writes.len(), 1);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn supervised_validation_rejects_wrong_code_and_out_of_range_before_writing() {
+        let mut coordinator = coordinator();
+        for params in [
+            json!({"monitor":"mon-a", "control":"brightness", "value":200, "confirm_write":true}),
+            json!({"monitor":"mon-a", "control":"brightness", "value":20, "vcp":0xD6, "confirm_write":true}),
+        ] {
+            assert!(coordinator.handle("monitors.validate_value", &params).is_err());
+        }
+        assert!(coordinator.into_transport().writes.is_empty());
+    }
+
+    #[test]
+    fn failed_direct_write_drops_the_current_profile_claim() {
+        let directory = scratch("failed-direct-claim");
+        let mut coordinator = coordinator_with(FakeTransport::with_monitor("mon-a", "Panel"), vec![sample_profile("day", 0, "brightness = 50")], &directory);
+        coordinator.handle("profile.apply", &json!({"id":"day", "monitor":"mon-a"})).unwrap();
+        coordinator.transport.fail_next_write = Some(TransportError::Timeout(String::from("unknown outcome")));
+        assert!(coordinator.handle("parameters.set", &json!({"monitor":"mon-a", "control":"brightness", "value":20})).is_err());
+        assert!(coordinator.current("mon-a").profile_id().is_none());
+        assert!(coordinator.applied_profile("mon-a").is_none());
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

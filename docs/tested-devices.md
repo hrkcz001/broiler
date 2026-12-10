@@ -1,5 +1,7 @@
 # Test evidence
 
+Historical evidence from 2026-10-25 follows. Its feature-status statements describe those exact builds, not the current application. Current discovery on 2026-12-07 found no controllable external display and excluded the internal panel; no new hardware write acceptance is claimed. Current release and UI verification must be recorded separately.
+
 Everything below was produced by a command that was actually run. Build and fake-backend
 evidence is kept separate from hardware evidence. A gate is listed as evidenced only when its
 own gate command produced real output; anything else is listed as not yet evidenced.

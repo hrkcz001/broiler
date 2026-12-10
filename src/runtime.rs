@@ -115,12 +115,9 @@ pub fn request_on(
             deadline,
         )
         .map_err(|error| {
-            // A pipe that closed without an answer means the coordinator went away mid-command.
-            if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                ClientError::NotRunning
-            } else {
-                ClientError::Channel(error.to_string())
-            }
+            // Once connected, a command may already have changed the display or storage.
+            // Losing its response must never authorize a standalone replay.
+            ClientError::Channel(format!("the coordinator request lost its response; outcome unknown: {error}"))
         })?;
 
     if response.ok {
@@ -236,9 +233,9 @@ pub enum Ask {
 
 /// Decide what this launch should do and, for a one-shot outcome, apply it exactly once.
 ///
-/// Hardware is only touched by the `ApplyOnce` branch, and that branch writes solely through the
-/// tested planner inside the coordinator.
-pub fn startup_step<C: crate::transport::Transport>(
+/// The caller must already hold session ownership. Both resident startup and the standalone
+/// wrapper take it before constructing the transport, including while a selection is persisted.
+fn startup_step<C: crate::transport::Transport>(
     coordinator: &mut Coordinator<C>,
     storage: &StorageContext,
     ask: Ask,
@@ -372,6 +369,29 @@ fn ask_for_profiles(storage: &StorageContext) -> Option<crate::win::ui::SetupAns
     Some(crate::win::ui::setup_window("broiler: no profiles", &message))
 }
 
+pub(crate) fn exclusive_writer<R>(operation: impl FnOnce() -> Result<R, ClientError>) -> Result<R, ClientError> {
+    let endpoint = pipe::local_endpoint().map_err(|error| ClientError::Channel(error.to_string()))?;
+    let (_lock, already_running) = InstanceLock::acquire(&endpoint)
+        .map_err(|error| ClientError::Channel(error.to_string()))?;
+    if already_running {
+        return Err(ClientError::Failure(Failure::new("busy", "a coordinator or transient writer already owns this session; nothing was written")));
+    }
+    operation()
+}
+
+/// A standalone write uses the same coordinator validation and session ownership as a resident
+/// write. In particular a missing pipe never grants permission to race an owner that is starting.
+pub fn write_request(storage: &StorageContext, method: &str, params: serde_json::Value) -> Result<serde_json::Value, ClientError> {
+    match request(storage, method, params.clone()) {
+        Err(ClientError::NotRunning) => exclusive_writer(|| {
+            let mut coordinator = transient_coordinator(storage)
+                .map_err(|(_, message)| ClientError::Channel(message))?;
+            coordinator.handle(method, &params).map_err(ClientError::Failure)
+        }),
+        other => other,
+    }
+}
+
 /// A coordinator over a transient worker, for the decision paths that must work without a resident
 /// process. The error carries the exit code the caller should use.
 fn transient_coordinator(
@@ -394,7 +414,21 @@ fn transient_coordinator(
 /// It builds a coordinator over a transient worker so the decision, and a one-shot application, do
 /// not require a resident process. Nothing is spawned here.
 pub fn startup_step_for_storage(storage: &StorageContext) -> StartupStep {
-    let mut coordinator = match transient_coordinator(storage) {
+    startup_step_for_storage_with(storage, Ask::WhenNeeded, || transient_coordinator(storage))
+}
+
+fn startup_step_for_storage_with<T: Transport>(storage: &StorageContext, ask: Ask, create: impl FnOnce() -> Result<Coordinator<T>, (i32, String)>) -> StartupStep {
+    match exclusive_writer(|| Ok(startup_step_with_owned_transport(storage, ask, create))) {
+        Ok(step) => step,
+        Err(error) => {
+            output::error_line(&format!("{}: {}", PRODUCT_NAME, error.message()));
+            StartupStep::Exit(6)
+        }
+    }
+}
+
+fn startup_step_with_owned_transport<T: Transport>(storage: &StorageContext, ask: Ask, create: impl FnOnce() -> Result<Coordinator<T>, (i32, String)>) -> StartupStep {
+    let mut coordinator = match create() {
         Ok(coordinator) => coordinator,
         Err((code, message)) => {
             log_error!("{message}");
@@ -402,7 +436,7 @@ pub fn startup_step_for_storage(storage: &StorageContext) -> StartupStep {
             return StartupStep::Exit(code);
         }
     };
-    startup_step(&mut coordinator, storage, Ask::WhenNeeded)
+    startup_step(&mut coordinator, storage, ask)
 }
 
 /// Run the resident coordinator until it is asked to stop. Returns the process exit code.
@@ -416,7 +450,7 @@ pub fn run_resident(storage: StorageContext) -> i32 {
         }
     };
 
-    let (_lock, already_running) = match InstanceLock::acquire(&endpoint) {
+    let (lock, already_running) = match InstanceLock::acquire(&endpoint) {
         Ok(result) => result,
         Err(error) => {
             log_error!("cannot take the instance lock: {error}");
@@ -525,10 +559,13 @@ pub fn run_resident(storage: StorageContext) -> i32 {
         .collect();
 
     let host = Box::new(TrayHost {
+        feedback_generation: 0,
         coordinator: Arc::clone(&coordinator),
         storage: storage.clone(),
         targets: targets.clone(),
         names: resident_names(&coordinator, &targets),
+        cached_settings: None,
+        cached_flyouts: std::collections::HashMap::new(),
         tray_window: std::sync::atomic::AtomicIsize::new(0),
         last_failure: Arc::new(Mutex::new(None)),
         applying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -548,6 +585,8 @@ pub fn run_resident(storage: StorageContext) -> i32 {
         &specs,
         crate::tray::Callbacks {
             user,
+            selection: Some(tray_selection),
+            feedback_context: Some(|user, generation| { if let Some(host) = unsafe { crate::runtime::host(user) } { host.feedback_generation = generation; } }),
             tooltip: tray_tooltip,
             activate: tray_activate,
             settings: tray_settings,
@@ -558,6 +597,7 @@ pub fn run_resident(storage: StorageContext) -> i32 {
             failure: tray_failure,
             settings_snapshot: tray_settings_snapshot,
             settings_apply: tray_settings_apply,
+            startup_apply: tray_startup_apply,
         },
     );
 
@@ -568,6 +608,7 @@ pub fn run_resident(storage: StorageContext) -> i32 {
         spawn_stop_watchdog(Arc::clone(&coordinator), storage.clone(), None);
         let result = Daemon::new(endpoint, Arc::clone(&coordinator)).run();
         unsafe { drop(Box::from_raw(user as *mut TrayHost)) };
+        finish_coordinator(coordinator, lock);
         return report_daemon(result);
     };
 
@@ -592,10 +633,46 @@ pub fn run_resident(storage: StorageContext) -> i32 {
     // The daemon's accept loop is blocked; one request on the pipe wakes it so it can notice the
     // shutdown flag and return.
     let _ = stop_resident(&storage);
-    let result = daemon.join().unwrap_or_else(|_| Ok(0));
+    let (result, completed) = join_daemon(daemon);
     drop(tray);
     unsafe { drop(Box::from_raw(user as *mut TrayHost)) };
+    if completed {
+        finish_coordinator(coordinator, lock);
+    } else {
+        // A panic is not evidence of an orderly coordinator shutdown. Keep ownership until
+        // process exit even if all known Arc users disappear during unwinding.
+        std::mem::forget(lock);
+    }
     report_daemon(result)
+}
+
+/// The accept thread can finish while detached handlers and tray operations still own the
+/// coordinator. Stop new work, then retain session ownership until the final user and transport
+/// have completed. There is deliberately no timeout that could authorize a replacement writer.
+fn finish_coordinator<T: Transport>(mut coordinator: Arc<Mutex<Coordinator<T>>>, lock: InstanceLock) {
+    {
+        let mut guard = coordinator.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = guard.handle("shutdown", &serde_json::Value::Null);
+    }
+    loop {
+        match Arc::try_unwrap(coordinator) {
+            Ok(completed) => {
+                drop(completed);
+                break;
+            }
+            Err(active) => coordinator = active,
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(lock);
+}
+
+fn join_daemon(daemon: std::thread::JoinHandle<std::io::Result<u64>>) -> (std::io::Result<u64>, bool) {
+    match daemon.join() {
+        Ok(result) => (result, true),
+        Err(_) => (Err(std::io::Error::new(std::io::ErrorKind::Other,
+            "the coordinator accept thread panicked")), false),
+    }
 }
 
 fn report_daemon(result: std::io::Result<u64>) -> i32 {
@@ -650,6 +727,7 @@ fn spawn_stop_watchdog(
 
 /// Everything the tray callbacks need. Reached through the `user` pointer, always on the UI thread.
 struct TrayHost {
+    feedback_generation: usize,
     coordinator: Arc<Mutex<Coordinator<crate::transport::WorkerTransport>>>,
     storage: StorageContext,
     /// The controlled monitors, in the order the tray slots use.
@@ -657,6 +735,10 @@ struct TrayHost {
     /// Their display names, read once when the icons were built, so a tooltip refresh costs no
     /// transport call at all.
     names: Vec<String>,
+    /// Last published settings, returned immediately while the writer owns the coordinator.
+    cached_settings: Option<crate::win::settings::Snapshot>,
+    /// Last rendered rows, retained while a hardware transaction holds the coordinator.
+    cached_flyouts: std::collections::HashMap<usize, crate::win::flyout::Content>,
     /// The tray owner window, so the coordinator thread can ask the UI thread for a flyout.
     tray_window: std::sync::atomic::AtomicIsize,
     /// Why the most recent apply failed, read by the row that reports it.
@@ -691,6 +773,9 @@ fn current_icon<T: crate::transport::Transport>(
     monitor: &str,
 ) -> Option<String> {
     let current = coordinator.current(monitor);
+    if !matches!(current.state, crate::reconcile::CurrentState::Applied | crate::reconcile::CurrentState::Matched) {
+        return None;
+    }
     let id = current.profile_id()?;
     coordinator
         .profile_icon(id)
@@ -757,11 +842,9 @@ fn refresh_click_cache<T: crate::transport::Transport>(
     coordinator: &Arc<Mutex<Coordinator<T>>>,
     cached: &std::sync::atomic::AtomicU8,
 ) {
-    let stored = coordinator
-        .lock()
-        .map(|guard| guard.settings().left_click)
-        .unwrap_or(crate::config::settings::LeftClick::Cycle);
-    cache_click_behaviour(cached, stored);
+    if let Ok(guard) = coordinator.try_lock() {
+        cache_click_behaviour(cached, guard.settings().left_click);
+    }
 }
 
 /// Store the behaviour so the next activation can read it without a lock.
@@ -780,18 +863,43 @@ fn cache_click_behaviour(cached: &std::sync::atomic::AtomicU8, value: crate::con
 /// the two states differ in provenance, which `status` reports and the tooltip does not need to.
 fn state_label<T: crate::transport::Transport>(coordinator: &Coordinator<T>, monitor: &str) -> String {
     let current = coordinator.current(monitor);
-    match current.profile_id() {
-        Some(id) => coordinator.profile_name(id).unwrap_or(id).to_string(),
-        None => match current.state {
-            crate::reconcile::CurrentState::Checking => String::from("Checking"),
-            crate::reconcile::CurrentState::Unknown => String::from("Unknown"),
-            _ => String::from("Custom"),
-        },
+    use crate::reconcile::CurrentState;
+    let name = current.profile_id().map(|id| coordinator.profile_name(id).unwrap_or(id));
+    match current.state {
+        CurrentState::Applied | CurrentState::Matched => name.unwrap_or("Unknown").to_string(),
+        CurrentState::AppliedUnverified => format!("{} (unverified)", name.unwrap_or("Profile")),
+        CurrentState::Checking => String::from("Checking"),
+        CurrentState::Unknown => String::from("Unknown"),
+        CurrentState::Custom => String::from("Custom"),
     }
 }
 
 unsafe fn host<'a>(user: *mut std::ffi::c_void) -> Option<&'a mut TrayHost> {
     (user as *mut TrayHost).as_mut()
+}
+
+fn tray_selection(user: *mut std::ffi::c_void) -> Option<Vec<(usize, crate::tray::IconSpec)>> {
+    let host = unsafe { host(user) }?;
+    let guard = host.coordinator.try_lock().ok()?;
+    let selected = guard.ui_targets_snapshot();
+    let total = selected.len();
+    let length = selected.iter().map(|(token, _, _)| token + 1).max().unwrap_or(0);
+    let mut targets = vec![String::new(); length];
+    let mut names = vec![String::new(); length];
+    let specs = selected.iter().enumerate().map(|(position, (token, id, name))| {
+        targets[*token] = id.clone();
+        names[*token] = name.clone();
+        (*token, crate::tray::IconSpec { monitor: id.clone(), glyph: current_icon(&guard, id)
+            .as_deref().map(crate::tray::Glyph::from_name).unwrap_or(crate::tray::Glyph::Monitor),
+            index: position + 1, badges: total > 1 })
+    }).collect();
+    if host.targets != targets {
+        host.cached_flyouts.clear();
+        if let Ok(mut failure) = host.last_failure.try_lock() { *failure = None; }
+    }
+    host.targets = targets;
+    host.names = names;
+    Some(specs)
 }
 
 /// The tooltip text for one icon, from cached state only.
@@ -803,7 +911,7 @@ fn tray_tooltip(user: *mut std::ffi::c_void, monitor: usize) -> String {
     let Some(host) = (unsafe { host(user) }) else {
         return String::from(PRODUCT_NAME);
     };
-    let total = host.targets.len();
+    let total = host.targets.iter().filter(|id| !id.is_empty()).count();
     let fallback = host
         .targets
         .get(monitor)
@@ -814,7 +922,14 @@ fn tray_tooltip(user: *mut std::ffi::c_void, monitor: usize) -> String {
         .get(monitor)
         .cloned()
         .unwrap_or_else(|| fallback.clone());
-    let (state, show_name) = match host.coordinator.lock() {
+    if host.applying.load(std::sync::atomic::Ordering::SeqCst) {
+        // Do not wait for the coordinator lock held by the DDC transaction.
+        return crate::tray::tooltip(host.targets.iter().take(monitor + 1).filter(|id| !id.is_empty()).count(), total, &name, false, "Applying profile; outcome pending");
+    }
+    if let Some(reason) = host.last_failure.lock().ok().and_then(|failure| failure.clone()) {
+        return crate::tray::tooltip(host.targets.iter().take(monitor + 1).filter(|id| !id.is_empty()).count(), total, &name, false, &format!("Failed: {reason}"));
+    }
+    let (state, show_name) = match host.coordinator.try_lock() {
         Ok(guard) => {
             // The display name of the profile, not the file id the user never sees.
             (
@@ -824,7 +939,7 @@ fn tray_tooltip(user: *mut std::ffi::c_void, monitor: usize) -> String {
         }
         Err(_) => (String::from("Custom"), false),
     };
-    crate::tray::tooltip(monitor + 1, total, &name, show_name, &state)
+    crate::tray::tooltip(host.targets.iter().take(monitor + 1).filter(|id| !id.is_empty()).count(), total, &name, show_name, &state)
 }
 
 fn tray_activate(user: *mut std::ffi::c_void, monitor: usize, _activation: crate::tray::Activation) {
@@ -842,8 +957,10 @@ fn tray_activate(user: *mut std::ffi::c_void, monitor: usize, _activation: crate
             // visible through the same publication every other command uses.
             start_operation(
                 host,
+                monitor,
                 id.clone(),
                 Work::Direct {
+                    row: usize::MAX,
                     what: String::from("cycle"),
                     method: "profile.next",
                     params: serde_json::json!({"monitor": id}),
@@ -884,7 +1001,7 @@ fn tray_flyout_content(
     user: *mut std::ffi::c_void,
     slot: usize,
 ) -> crate::win::flyout::Content {
-    use crate::win::flyout::{Content, Item, State};
+    use crate::win::flyout::{Content, Item};
 
     let Some(host) = (unsafe { host(user) }) else {
         return Content {
@@ -897,18 +1014,21 @@ fn tray_flyout_content(
             items: Vec::new(),
         };
     };
-    let total = host.targets.len();
+    let total = host.targets.iter().filter(|id| !id.is_empty()).count();
     let Some(id) = host.targets.get(slot).cloned() else {
         return Content {
-            title: crate::win::flyout::heading(slot + 1, total, PRODUCT_NAME, false),
+            title: crate::win::flyout::heading(host.targets.iter().take(slot + 1).filter(|id| !id.is_empty()).count(), total, PRODUCT_NAME, false),
             items: Vec::new(),
         };
     };
-    let Ok(mut guard) = host.coordinator.lock() else {
-        return Content {
-            title: crate::win::flyout::heading(slot + 1, total, &id, false),
+    let Ok(mut guard) = host.coordinator.try_lock() else {
+        let mut content = host.cached_flyouts.get(&slot).cloned().unwrap_or(Content {
+            title: crate::win::flyout::heading(host.targets.iter().take(slot + 1).filter(|id| !id.is_empty()).count(), total, &id, false),
             items: Vec::new(),
-        };
+        });
+        // A busy writer provides no fresh evidence for a Current marker.
+        for item in &mut content.items { item.state = crate::win::flyout::State::Normal; }
+        return content;
     };
     let name = host
         .names
@@ -918,7 +1038,7 @@ fn tray_flyout_content(
     let show_name = guard.settings().always_show_monitor_name;
     // The marker comes from the same snapshot as the icon and the tooltip, so the flyout cannot claim
     // a profile the other surfaces do not.
-    let current = guard.current(&id).profile_id().map(str::to_string);
+    let current = guard.current(&id);
     let listed = guard
         .handle("profiles.list", &serde_json::Value::Null)
         .ok()
@@ -934,11 +1054,7 @@ fn tray_flyout_content(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(&profile_id)
                 .to_string();
-            let state = if current.as_deref() == Some(profile_id.as_str()) {
-                State::Current
-            } else {
-                State::Normal
-            };
+            let state = profile_row_state(&current, &profile_id);
             let icon = profile
                 .get("icon")
                 .and_then(serde_json::Value::as_str)
@@ -952,10 +1068,12 @@ fn tray_flyout_content(
             })
         })
         .collect();
-    Content {
-        title: crate::win::flyout::heading(slot + 1, total, &name, show_name),
+    let content = Content {
+        title: crate::win::flyout::heading(host.targets.iter().take(slot + 1).filter(|id| !id.is_empty()).count(), total, &name, show_name),
         items,
-    }
+    };
+    host.cached_flyouts.insert(slot, content.clone());
+    content
 }
 
 /// Apply the profile the user picked in the flyout.
@@ -969,10 +1087,17 @@ fn tray_choose(user: *mut std::ffi::c_void, slot: usize, row: usize) {
     let Some(monitor) = host.targets.get(slot).cloned() else {
         return;
     };
-    // Nothing is looked up here. The row is turned into a profile id inside the worker thread: this
-    // callback runs on the UI thread, and a lookup would wait for the coordinator lock that a running
-    // DDC transaction holds, which is exactly how the popup stopped responding under a slow worker.
-    start_operation(host, monitor, Work::Row { row });
+    // Resolve only the displayed cached row, never the coordinator's possibly replaced registry.
+    if let Some(request) = choose_request(host, slot, row) {
+        start_operation(host, slot, monitor, request);
+    }
+}
+
+fn choose_request(host: &TrayHost, slot: usize, row: usize) -> Option<Work> {
+    let monitor = host.targets.get(slot).filter(|id| !id.is_empty())?;
+    let profile = &host.cached_flyouts.get(&slot)?.items.get(row)?.id;
+    Some(Work::Direct { row, what: profile.clone(), method: "profile.apply",
+        params: serde_json::json!({"id": profile, "monitor": monitor}) })
 }
 
 /// Run one coordinator command off the UI thread and report the outcome back to the tray.
@@ -985,28 +1110,70 @@ fn tray_choose(user: *mut std::ffi::c_void, slot: usize, row: usize) {
 /// learn about a completed cycle or apply instead of only the surface that started it.
 /// What one operation applies.
 ///
-/// The row case carries no profile id: it is resolved inside the worker thread, because resolving it
-/// needs the coordinator lock and a DDC transaction holds that lock for the whole write. Doing the
-/// lookup on the UI thread is what froze the popup when the worker was slow.
+/// Profile ids are captured from displayed rows before queueing. No registry lookup on the UI.
 enum Work {
     Direct {
+        row: usize,
         what: String,
         method: &'static str,
         params: serde_json::Value,
     },
-    Row {
-        row: usize,
-    },
+
 }
 
-fn start_operation(host: &TrayHost, monitor: String, request: Work) {
+fn profile_row_state(current: &crate::reconcile::CurrentProfile, id: &str) -> crate::win::flyout::State {
+    use crate::{reconcile::CurrentState, win::flyout::State};
+    if current.profile_id() != Some(id) { return State::Normal; }
+    match current.state {
+        CurrentState::Applied | CurrentState::Matched => State::Current,
+        CurrentState::AppliedUnverified => State::Unverified,
+        _ => State::Normal,
+    }
+}
+
+fn operation_failure_text(outcome: &Result<serde_json::Value, Failure>) -> Option<String> {
+    match outcome {
+        Ok(result) => {
+            if matches!(result.get("status").and_then(serde_json::Value::as_str), Some("applied" | "applied_unverified")) {
+                return None;
+            }
+            let errors: Vec<String> = result.get("monitors").and_then(serde_json::Value::as_array)
+                .into_iter().flatten()
+                .flat_map(|monitor| monitor.get("fields").and_then(serde_json::Value::as_array).into_iter().flatten())
+                .filter_map(|field| field.get("error"))
+                .filter_map(|error| Some(format!("{}: {}", error.get("kind")?.as_str()?, error.get("message")?.as_str()?)))
+                .collect();
+            if !errors.is_empty() { return Some(errors.join("; ")); }
+            Some(result.get("cause").or_else(|| result.get("status")).and_then(serde_json::Value::as_str).unwrap_or("failed").to_string())
+        }
+        Err(error) => Some(format!("{}: {}", error.kind, error.message)),
+    }
+}
+
+fn operation_result_code(outcome: &Result<serde_json::Value, Failure>) -> isize {
+    match outcome.as_ref().ok().and_then(|result| result.get("status")).and_then(serde_json::Value::as_str) {
+        Some("applied") => 0,
+        Some("applied_unverified") => 3,
+        _ => 1,
+    }
+}
+
+fn execute_ui_work<T: Transport>(guard: &mut Coordinator<T>, token: usize, monitor: &str,
+    method: &str, params: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+    if guard.ui_target(token) != Some(monitor) {
+        return Err(Failure::new("stale_selection", "the selected monitor callback was retired; nothing was written"));
+    }
+    guard.handle(method, params)
+}
+
+fn start_operation(host: &TrayHost, token: usize, monitor: String, request: Work) {
+    let generation = host.feedback_generation;
     let row = match &request {
-        Work::Direct { .. } => None,
-        Work::Row { row } => Some(*row),
+        Work::Direct { row, .. } => Some(*row),
     };
     let what = match &request {
         Work::Direct { what, .. } => what.clone(),
-        Work::Row { .. } => String::from("profile"),
+
     };
     let window = host
         .tray_window
@@ -1023,9 +1190,9 @@ fn start_operation(host: &TrayHost, monitor: String, request: Work) {
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     window as windows_sys::Win32::Foundation::HWND,
-                    crate::win::flyout::RESULT,
-                    row,
-                    1,
+                    crate::tray::OPERATION_RESULT,
+                    generation,
+                    ((row.wrapping_add(1) << 2) | 1 as usize) as isize,
                 );
             }
         }
@@ -1041,68 +1208,27 @@ fn start_operation(host: &TrayHost, monitor: String, request: Work) {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                 window as windows_sys::Win32::Foundation::HWND,
-                crate::win::flyout::RESULT,
-                row,
-                2,
+                crate::tray::OPERATION_RESULT,
+                    generation,
+                    ((row.wrapping_add(1) << 2) | 2 as usize) as isize,
             );
         }
     }
     std::thread::spawn(move || {
-        let mut method = "profile.apply";
-        let mut what = what;
-        let outcome = match request {
-            Work::Direct {
-                what: direct_what,
-                method: direct_method,
-                params,
-            } => {
-                what = direct_what;
-                method = direct_method;
-                match coordinator.lock() {
-                    Ok(mut guard) => guard.handle(method, &params),
-                    Err(_) => Err(crate::ipc::Failure::new(
-                        "internal",
-                        "the coordinator lock was poisoned",
-                    )),
-                }
-            }
-            Work::Row { row } => match coordinator.lock() {
-                Ok(mut guard) => {
-                    let profile = guard
-                        .handle("profiles.list", &serde_json::Value::Null)
-                        .ok()
-                        .and_then(|result| result.get("profiles").cloned())
-                        .and_then(|value| value.as_array().cloned())
-                        .unwrap_or_default()
-                        .get(row)
-                        .and_then(|profile| profile.get("id"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                    match profile {
-                        Some(profile) => {
-                            what = profile.clone();
-                            guard.handle(
-                                "profile.apply",
-                                &serde_json::json!({"id": profile, "monitor": monitor}),
-                            )
-                        }
-                        None => Err(crate::ipc::Failure::new(
-                            "internal",
-                            "the chosen row no longer names a profile",
-                        )),
-                    }
-                }
-                Err(_) => Err(crate::ipc::Failure::new(
-                    "internal",
-                    "the coordinator lock was poisoned",
-                )),
-            },
+        let Work::Direct { what, method, params, .. } = request;
+        let mut locked = coordinator.lock();
+        let outcome = match locked.as_mut() {
+            Ok(guard) => execute_ui_work(guard, token, &monitor, method, &params),
+            Err(_) => Err(crate::ipc::Failure::new("internal", "the coordinator lock was poisoned")),
         };
-        let applied = matches!(
-            &outcome,
-            Ok(result) if result.get("status").and_then(serde_json::Value::as_str) == Some("applied")
-        );
+        let result_code = operation_result_code(&outcome);
+        let applied = result_code == 0;
         match &outcome {
+            Ok(result) if result_code == 3 => {
+                log_info!("{monitor}: {what} writes acknowledged but unverified ({method}); readback did not match");
+                for field in applied_fields(result) { log_info!("{monitor}: {field}"); }
+                if let Ok(mut guard) = failure.lock() { *guard = None; }
+            }
             Ok(result) if applied => {
                 // A hardware write is only acceptable with a stated reason and recorded values, so
                 // the log carries the requested value, the value written and what the device reported
@@ -1122,16 +1248,20 @@ fn start_operation(host: &TrayHost, monitor: String, request: Work) {
                     .unwrap_or("failed");
                 log_error!("{monitor}: {what} was not applied ({status})");
                 if let Ok(mut guard) = failure.lock() {
-                    *guard = Some(status.to_string());
+                    *guard = operation_failure_text(&outcome);
                 }
+            }
+            Err(error) if error.kind == "stale_selection" => {
+                log_info!("{monitor}: retired UI work was discarded without writing");
             }
             Err(error) => {
                 log_error!("{monitor}: {what} failed: {}", error.message);
                 if let Ok(mut guard) = failure.lock() {
-                    *guard = Some(error.message.clone());
+                    *guard = operation_failure_text(&outcome);
                 }
             }
         }
+        drop(locked);
         applying.store(false, std::sync::atomic::Ordering::SeqCst);
         // The coordinator has already published the change; this message only tells the flyout which
         // row it was, so an error can be shown against the row the user clicked.
@@ -1139,9 +1269,9 @@ fn start_operation(host: &TrayHost, monitor: String, request: Work) {
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     window as windows_sys::Win32::Foundation::HWND,
-                    crate::win::flyout::RESULT,
-                    row,
-                    if applied { 0 } else { 1 },
+                    crate::tray::OPERATION_RESULT,
+                    generation,
+                    ((row.wrapping_add(1) << 2) | result_code as usize) as isize,
                 );
             }
         }
@@ -1159,7 +1289,8 @@ fn applied_fields(result: &serde_json::Value) -> Vec<String> {
             continue;
         };
         for field in fields {
-            if field.get("status").and_then(serde_json::Value::as_str) != Some("applied") {
+            let status = field.get("status").and_then(serde_json::Value::as_str);
+            if !matches!(status, Some("applied" | "applied_unverified")) {
                 continue;
             }
             lines.push(format!(
@@ -1189,8 +1320,9 @@ fn applied_fields(result: &serde_json::Value) -> Vec<String> {
 /// The icon name of the profile this monitor is currently in, if one is certified.
 fn tray_glyph(user: *mut std::ffi::c_void, slot: usize) -> Option<String> {
     let host = unsafe { host(user) }?;
+    if host.applying.load(std::sync::atomic::Ordering::SeqCst) { return None; }
     let id = host.targets.get(slot)?.clone();
-    let guard = host.coordinator.lock().ok()?;
+    let guard = host.coordinator.try_lock().ok()?;
     current_icon(&guard, &id)
 }
 
@@ -1212,10 +1344,14 @@ fn tray_settings_snapshot(user: *mut std::ffi::c_void) -> crate::win::settings::
     let Some(host) = (unsafe { host(user) }) else {
         return fallback;
     };
-    let Ok(mut guard) = host.coordinator.lock() else {
-        return fallback;
+    let Ok(mut guard) = host.coordinator.try_lock() else {
+        return host.cached_settings.clone().unwrap_or(crate::win::settings::Snapshot {
+            left_click: click_behaviour(&host.left_click),
+            monitors: host.targets.iter().filter(|id| !id.is_empty()).count(),
+            ..fallback
+        });
     };
-    let monitors = guard.resident_targets().len();
+    let monitors = guard.ui_targets_snapshot().len();
     let profiles = guard
         .handle("profiles.list", &serde_json::Value::Null)
         .ok()
@@ -1229,13 +1365,21 @@ fn tray_settings_snapshot(user: *mut std::ffi::c_void) -> crate::win::settings::
     // The cache is refreshed from the same read the window gets, so the visible control and the next
     // click can never disagree.
     cache_click_behaviour(&host.left_click, left_click);
-    crate::win::settings::Snapshot {
+    let snapshot = crate::win::settings::Snapshot {
         left_click,
         always_show_monitor_name: guard.settings().always_show_monitor_name,
         monitors,
         profiles,
-        start_at_logon: false,
-    }
+        start_at_logon: crate::startup::status(&host.storage).ok()
+            .and_then(|value| value.get("matches").and_then(serde_json::Value::as_bool)).unwrap_or(false),
+    };
+    host.cached_settings = Some(snapshot.clone());
+    snapshot
+}
+
+fn tray_startup_apply(user: *mut std::ffi::c_void, enabled: bool) -> bool {
+    let Some(host) = (unsafe { host(user) }) else { return false; };
+    apply_setting(host, "startup.launch_at_login", if enabled { "true" } else { "false" })
 }
 
 /// Perform one action from the settings window. The return value says whether it took effect.
@@ -1341,7 +1485,7 @@ fn tray_settings_apply(
 /// The window shows what the coordinator holds, so a refused write must return false: the caller
 /// reverts the control instead of leaving a value visible that was never stored.
 fn apply_setting(host: &TrayHost, key: &str, value: &str) -> bool {
-    let result = match host.coordinator.lock() {
+    let result = match host.coordinator.try_lock() {
         Ok(mut guard) => guard.handle(
             "settings.set",
             &serde_json::json!({"key": key, "value": value}),
@@ -1514,6 +1658,362 @@ impl Transport for TransientTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicked_daemon_join_is_not_reported_as_success() {
+        let daemon = std::thread::spawn(|| -> std::io::Result<u64> {
+            panic!("fixture accept-loop panic");
+        });
+        let (result, completed) = join_daemon(daemon);
+        assert!(!completed, "a panicked coordinator must not authorize releasing session ownership");
+        assert!(result.is_err(), "a coordinator panic is not a successful zero-connection shutdown");
+        assert_eq!(report_daemon(result), 6);
+    }
+
+    #[test]
+    fn resident_ownership_outlives_accept_loop_until_last_coordinator_user_finishes() {
+        use std::sync::mpsc;
+        let (storage, base) = isolated("resident-completion");
+        let namespace = crate::pipe::fixture::namespace("resident-completion");
+        crate::pipe::fixture::with_namespace(&namespace, || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (owner, exists) = InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            let coordinator = Arc::new(Mutex::new(Coordinator::new(
+                crate::transport::FakeTransport::new(), Settings::default(),
+                ProfileRegistry::default(), storage.settings_file(),
+            )));
+            // A detached connection/operation can retain this after the accept loop has joined.
+            let active_operation = Arc::clone(&coordinator);
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let cleanup = std::thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                finish_coordinator(coordinator, owner);
+                done_tx.send(()).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let returned_early = done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+            let mut entered = false;
+            let second = exclusive_writer(|| { entered = true; Ok(()) });
+            drop(active_operation);
+            cleanup.join().unwrap();
+            assert!(!returned_early, "accept-loop completion must not release a still-used coordinator");
+            assert!(second.is_err(), "a second writer must be refused while an old coordinator user remains");
+            assert!(!entered);
+            assert!(exclusive_writer(|| Ok(())).is_ok(), "ownership releases after confirmed completion");
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_connected_writer_losing_its_reply_never_becomes_an_offline_fallback() {
+        let (storage, base) = isolated("lost-write-reply");
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("lost-write-reply"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let connection = crate::pipe::ServerConnection::create(&endpoint, true).unwrap();
+            let server = std::thread::spawn(move || {
+                connection.connect().unwrap();
+                let request = connection.read_request(Instant::now() + Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(request.method, "parameters.set");
+                // The owner may have applied the write before dying without a response.
+                connection.disconnect();
+            });
+            let outcome = request(&storage, "parameters.set", serde_json::json!({"monitor":"mon-a", "control":"brightness", "value":40}));
+            server.join().unwrap();
+            assert!(matches!(outcome, Err(ClientError::Channel(_))), "a sent request has an unknown outcome, not permission to replay: {outcome:?}");
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn startup_refuses_an_owner_before_its_pipe_appears_without_creating_transport() {
+        let (storage, base) = isolated("startup-owner-no-pipe");
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("startup-owner"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (_owner, exists) = InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            let mut created = false;
+            let step = startup_step_for_storage_with(&storage, Ask::Never, || {
+                created = true;
+                Ok(Coordinator::new(crate::transport::FakeTransport::with_monitor("mon-a", "Panel"), Settings::default(), registry(&["day"]), storage.settings_file()))
+            });
+            assert!(!created, "a missing pipe is not permission to start a second writer");
+            assert_eq!(step, StartupStep::Exit(6));
+            assert!(!storage.settings_file().exists());
+        });
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn two_startups_keep_ownership_until_timed_out_transport_finishes_shutdown() {
+        use crate::transport::{ControlReading, FakeTransport, MonitorSummary, TransportError, WriteOutcome};
+        use std::sync::{mpsc, atomic::{AtomicUsize, Ordering}};
+        struct DelayedShutdown {
+            inner: FakeTransport,
+            shutting_down: mpsc::Sender<()>,
+            confirmed_exit: mpsc::Receiver<()>,
+            attempts: Arc<AtomicUsize>,
+        }
+        impl Transport for DelayedShutdown {
+            fn monitors(&mut self) -> Result<Vec<MonitorSummary>, TransportError> { self.inner.monitors() }
+            fn read(&mut self, id: &str, control: &str) -> Result<ControlReading, TransportError> { self.inner.read(id, control) }
+            fn capabilities(&mut self, id: &str) -> Result<Option<String>, TransportError> { self.inner.capabilities(id) }
+            fn write(&mut self, _: &str, _: &str, _: u64) -> Result<WriteOutcome, TransportError> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                Err(TransportError::Timeout("fixture write outcome unknown".into()))
+            }
+        }
+        impl Drop for DelayedShutdown {
+            fn drop(&mut self) {
+                self.shutting_down.send(()).unwrap();
+                self.confirmed_exit.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+        }
+        let (storage, base) = isolated("two-startup-shutdown");
+        let namespace = crate::pipe::fixture::namespace("two-startups");
+        let (enter_tx, enter_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let thread_storage = storage.clone();
+        let thread_namespace = namespace.clone();
+        let thread_attempts = Arc::clone(&attempts);
+        let first = std::thread::spawn(move || crate::pipe::fixture::with_namespace(&thread_namespace, || {
+            startup_step_for_storage_with(&thread_storage, Ask::Never, || Ok(Coordinator::new(DelayedShutdown { inner: FakeTransport::with_monitor("mon-a", "Panel"), shutting_down: enter_tx, confirmed_exit: exit_rx, attempts: thread_attempts }, Settings::default(), registry(&["day"]), thread_storage.settings_file())))
+        }));
+        enter_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        crate::pipe::fixture::with_namespace(&namespace, || {
+            let mut created = false;
+            let second = startup_step_for_storage_with(&storage, Ask::Never, || {
+                created = true;
+                Ok(Coordinator::new(FakeTransport::with_monitor("mon-a", "Panel"), Settings::default(), registry(&["day"]), storage.settings_file()))
+            });
+            // Always release the fixture before asserting, even when ownership regresses.
+            exit_tx.send(()).unwrap();
+            assert_eq!(second, StartupStep::Exit(6));
+            assert!(!created, "no replacement before shutdown has confirmed exit");
+        });
+        assert_eq!(first.join().unwrap(), StartupStep::Exit(6));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "a timeout is not replayed");
+        crate::pipe::fixture::with_namespace(&namespace, || assert!(exclusive_writer(|| Ok(())).is_ok()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pending_tooltip_does_not_claim_the_previous_profile() {
+        let mut host = TrayHost {
+            feedback_generation: 0,
+            coordinator: Arc::new(Mutex::new(Coordinator::new(crate::transport::WorkerTransport::new(PathBuf::from("fixture-never-started.exe")), Settings::default(), ProfileRegistry::default(), PathBuf::from("fixture-never-read.toml")))),
+            storage: StorageContext::for_test(&std::env::temp_dir().join("broiler-tooltip-fixture")),
+            targets: vec!["mon-a".into()], names: vec!["Panel".into()],
+            cached_settings: None,
+            cached_flyouts: std::collections::HashMap::new(),
+            tray_window: std::sync::atomic::AtomicIsize::new(0),
+            last_failure: Arc::new(Mutex::new(None)),
+            applying: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            left_click: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        };
+        let text = tray_tooltip((&mut host as *mut TrayHost).cast(), 0);
+        assert!(text.contains("Applying"), "pending tooltip must be explicit: {text}");
+        host.targets = vec![String::new(), "mon-a".into(), "mon-b".into()];
+        host.names = vec![String::new(), "Panel".into(), "Second".into()];
+        let text = tray_tooltip((&mut host as *mut TrayHost).cast(), 1);
+        assert!(text.starts_with("1/2 Panel"), "callback tokens are not display positions: {text}");
+        host.targets = vec!["mon-a".into()];
+        host.names = vec!["Panel".into()];
+        let coordinator = Arc::clone(&host.coordinator);
+        let locked = coordinator.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let glyph = tray_glyph((&mut host as *mut TrayHost).cast(), 0);
+            send.send(glyph).unwrap();
+            host
+        });
+        let result = receive.recv_timeout(Duration::from_millis(250));
+        drop(locked);
+        let mut host = worker.join().unwrap();
+        assert_eq!(result, Ok(None), "pending glyph callback must not wait on hardware");
+        host.applying.store(false, std::sync::atomic::Ordering::SeqCst);
+        *host.last_failure.lock().unwrap() = Some("timeout: write response lost; outcome unknown".into());
+        let text = tray_tooltip((&mut host as *mut TrayHost).cast(), 0);
+        assert!(text.contains("timeout") && text.contains("unknown"), "failed tooltip must preserve uncertainty: {text}");
+    }
+
+    #[test]
+    fn settings_snapshot_returns_without_waiting_for_a_hardware_transaction() {
+        let mut host = TrayHost {
+            feedback_generation: 0,
+            coordinator: Arc::new(Mutex::new(Coordinator::new(crate::transport::WorkerTransport::new(PathBuf::from("fixture-never-started.exe")), Settings::default(), ProfileRegistry::default(), PathBuf::from("fixture-never-read.toml")))),
+            storage: StorageContext::for_test(&std::env::temp_dir().join("broiler-snapshot-fixture")),
+            targets: vec!["mon-a".into()], names: vec!["Panel".into()],
+            cached_settings: Some(crate::win::settings::Snapshot {
+                left_click: crate::config::settings::LeftClick::Flyout,
+                always_show_monitor_name: true, monitors: 1, profiles: 7, start_at_logon: true,
+            }),
+            cached_flyouts: std::collections::HashMap::new(),
+            tray_window: std::sync::atomic::AtomicIsize::new(0),
+            last_failure: Arc::new(Mutex::new(None)),
+            applying: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            left_click: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+        };
+        let coordinator = Arc::clone(&host.coordinator);
+        let locked = coordinator.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let snapshot = tray_settings_snapshot((&mut host as *mut TrayHost).cast());
+            send.send((snapshot.left_click, snapshot.always_show_monitor_name,
+                snapshot.monitors, snapshot.profiles, snapshot.start_at_logon)).unwrap();
+        });
+        let returned = receive.recv_timeout(Duration::from_millis(250));
+        // Release before joining even on RED; never strand a test thread behind the mutex.
+        drop(locked);
+        thread.join().unwrap();
+        assert_eq!(returned, Ok((crate::config::settings::LeftClick::Flyout, true, 1, 7, true)),
+            "settings refresh must not wait behind hardware or overwrite the cached choice");
+    }
+
+    #[test]
+    fn flyout_refresh_does_not_wait_for_a_hardware_transaction() {
+        let mut host = TrayHost {
+            feedback_generation: 0,
+            coordinator: Arc::new(Mutex::new(Coordinator::new(crate::transport::WorkerTransport::new(PathBuf::from("fixture-never-started.exe")), Settings::default(), ProfileRegistry::default(), PathBuf::from("fixture-never-read.toml")))),
+            storage: StorageContext::for_test(&std::env::temp_dir().join("broiler-flyout-busy-fixture")),
+            targets: vec!["mon-a".into()], names: vec!["Panel".into()],
+            cached_settings: None,
+            cached_flyouts: std::collections::HashMap::from([(0, crate::win::flyout::Content {
+                title: "Panel".into(), items: vec![crate::win::flyout::Item {
+                    id: "day".into(), name: "Day".into(), icon: "day".into(),
+                    state: crate::win::flyout::State::Current,
+                }],
+            })]),
+            tray_window: std::sync::atomic::AtomicIsize::new(0),
+            last_failure: Arc::new(Mutex::new(None)),
+            applying: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            left_click: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+        };
+        let coordinator = Arc::clone(&host.coordinator);
+        let locked = coordinator.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let content = tray_flyout_content((&mut host as *mut TrayHost).cast(), 0);
+            send.send(content.items.into_iter().map(|item| (item.id, item.state)).collect::<Vec<_>>()).unwrap();
+        });
+        let returned = receive.recv_timeout(Duration::from_millis(250));
+        drop(locked);
+        thread.join().unwrap();
+        assert_eq!(returned, Ok(vec![("day".into(), crate::win::flyout::State::Normal)]),
+            "busy flyout refresh preserves row identities without claiming stale Current evidence");
+    }
+
+    #[test]
+    fn row_request_captures_displayed_profile_without_waiting_for_registry() {
+        let mut host = TrayHost {
+            feedback_generation: 0,
+            coordinator: Arc::new(Mutex::new(Coordinator::new(crate::transport::WorkerTransport::new(PathBuf::from("fixture-never-started.exe")), Settings::default(), registry(&["replacement"]), PathBuf::from("fixture-never-read.toml")))),
+            storage: StorageContext::for_test(&std::env::temp_dir().join("broiler-captured-row")),
+            targets: vec!["mon-a".into()], names: vec!["Panel".into()], cached_settings: None,
+            cached_flyouts: std::collections::HashMap::from([(0, crate::win::flyout::Content {
+                title: "Panel".into(), items: vec![crate::win::flyout::Item { id: "displayed".into(), name: "Displayed".into(), icon: "day".into(), state: crate::win::flyout::State::Normal }],
+            })]), tray_window: std::sync::atomic::AtomicIsize::new(0),
+            last_failure: Arc::new(Mutex::new(None)), applying: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            left_click: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+        };
+        let coordinator = Arc::clone(&host.coordinator);
+        let locked = coordinator.lock().unwrap();
+        let work = choose_request(&host, 0, 0).expect("displayed row");
+        drop(locked);
+        match work {
+            Work::Direct { params, .. } => assert_eq!(params["id"], "displayed"),
+        }
+        host.cached_flyouts.clear();
+        assert!(choose_request(&host, 0, 0).is_none(), "uncaptured rows are not actionable");
+    }
+
+    #[test]
+    fn queued_ui_work_is_refused_after_selection_retirement() {
+        let (storage, base) = isolated("retired-ui-work");
+        let mut guard = Coordinator::new(crate::transport::FakeTransport::with_monitor("mon-a", "Panel"),
+            Settings::default(), registry(&["day"]), storage.settings_file()).with_storage(storage);
+        guard.handle("monitors.select", &serde_json::json!({"monitor_ids":["mon-a"], "remember":false})).unwrap();
+        let token = guard.ui_targets_snapshot()[0].0;
+        guard.handle("monitors.select", &serde_json::json!({"monitor_ids":[], "remember":false})).unwrap();
+        let outcome = execute_ui_work(&mut guard, token, "mon-a", "profile.apply", &serde_json::json!({"id":"day", "monitor":"mon-a"}));
+        let writes = guard.into_transport().writes;
+        let _ = std::fs::remove_dir_all(base);
+        assert!(matches!(outcome, Err(ref failure) if failure.kind == "stale_selection"), "retired work must be refused: {outcome:?}");
+        assert!(writes.is_empty(), "retired work must never write hardware");
+    }
+
+    #[test]
+    fn settings_change_is_refused_immediately_while_hardware_is_busy() {
+        let (storage, base) = isolated("settings-busy");
+        let mut host = TrayHost {
+            feedback_generation: 0,
+            coordinator: Arc::new(Mutex::new(Coordinator::new(
+                crate::transport::WorkerTransport::new(PathBuf::from("fixture-never-started.exe")),
+                Settings::default(), ProfileRegistry::default(), storage.settings_file()))),
+            storage, targets: vec!["mon-a".into()], names: vec!["Panel".into()],
+            cached_settings: None, cached_flyouts: std::collections::HashMap::new(),
+            tray_window: std::sync::atomic::AtomicIsize::new(0),
+            last_failure: Arc::new(Mutex::new(None)),
+            applying: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            left_click: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        };
+        let coordinator = Arc::clone(&host.coordinator);
+        let locked = coordinator.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let accepted = tray_settings_apply((&mut host as *mut TrayHost).cast(),
+                crate::win::settings::Action::LeftClick(crate::config::settings::LeftClick::Flyout));
+            send.send(accepted).unwrap();
+        });
+        let returned = receive.recv_timeout(Duration::from_millis(250));
+        drop(locked);
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(base);
+        assert_eq!(returned, Ok(false), "a settings callback must not queue behind hardware");
+    }
+
+    #[test]
+    fn failed_apply_preserves_typed_cause_in_ui_feedback() {
+        let result = serde_json::json!({"status":"not_applied", "cause":"timeout", "monitors":[{"fields":[{"status":"failed", "state":"timeout", "error":{"kind":"timeout", "message":"write response lost; outcome unknown"}}]}]});
+        assert_eq!(operation_failure_text(&Ok(result)).as_deref(), Some("timeout: write response lost; outcome unknown"));
+        assert_eq!(operation_failure_text(&Err(Failure::new("protocol_error", "invalid worker reply"))).as_deref(), Some("protocol_error: invalid worker reply"));
+    }
+
+    #[test]
+    fn acknowledged_preset_mismatch_is_unverified_on_all_production_surfaces() {
+        let (storage, base) = isolated("preset-presentation");
+        let mut transport = crate::transport::FakeTransport::with_monitor("mon-a", "Panel");
+        transport.capabilities = Some("(vcp(14(05 08)))".into());
+        transport.observe_offset = -3; // Request 8; the fake readback reports 5.
+        let profile = crate::config::profile::parse("schema_version = 1\nid = \"warm\"\nname = \"Warm\"\nicon = \"day\"\n[monitor]\ncolor_temperature = { vcp = 0x14, raw = 8 }\n", std::path::Path::new("warm.toml")).unwrap();
+        let mut coordinator = Coordinator::new(transport, Settings::default(), ProfileRegistry::new(vec![profile]).unwrap(), storage.settings_file());
+        let result = coordinator.handle("profile.apply", &serde_json::json!({"id":"warm", "monitor":"mon-a"})).unwrap();
+        assert_eq!(result["status"], "applied_unverified");
+        assert_eq!(result["monitors"][0]["fields"][0]["observed"], 5);
+        let row = profile_row_state(&coordinator.current("mon-a"), "warm");
+        assert_eq!((current_icon(&coordinator, "mon-a"), state_label(&coordinator, "mon-a"), crate::win::flyout::marker_text(&row), operation_result_code(&Ok(result.clone()))),
+            (None, "Warm (unverified)".into(), "Unverified", 3));
+        assert!(crate::win::flyout::status_text(&row, "Warm").contains("unverified"));
+        let reason = result["monitors"][0]["fields"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains('8') && reason.contains('5'), "mismatch wording must describe evidence, not a universal panel quirk: {reason}");
+        assert_eq!(operation_result_code(&Err(Failure::new("timeout", "outcome unknown"))), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_transient_writer_cannot_start_while_an_owner_is_starting_without_a_pipe() {
+        crate::pipe::fixture::with_namespace(&crate::pipe::fixture::namespace("writer-race"), || {
+            let endpoint = crate::pipe::local_endpoint().unwrap();
+            let (_owner, exists) = InstanceLock::acquire(&endpoint).unwrap();
+            assert!(!exists);
+            let mut entered = false;
+            let result = exclusive_writer(|| { entered = true; Ok(()) });
+            assert!(result.is_err(), "a second writer must be refused even before its pipe exists");
+            assert!(!entered);
+        });
+    }
 
     /// An isolated root in the scratch directory: no test reads the user's real AppData.
     fn isolated(name: &str) -> (StorageContext, PathBuf) {

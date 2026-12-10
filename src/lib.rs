@@ -32,6 +32,7 @@ pub mod plan;
 pub mod reconcile;
 pub mod runtime;
 pub mod state;
+pub mod startup;
 pub mod storage;
 pub mod tray;
 pub mod supervisor;

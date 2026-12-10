@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=res/broiler.rc");
     println!("cargo:rerun-if-changed=res/broiler-tray.rc");
     println!("cargo:rerun-if-changed=res/broiler.manifest");
+    println!("cargo:rerun-if-changed=res/broiler.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     let target = env::var("TARGET").unwrap_or_default();

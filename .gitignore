@@ -1,3 +1,5 @@
 /target/
 /dist/
+/.unslop-anything/
+/docs/handoff-ui-redesign-2026-12-07.md
 *.log

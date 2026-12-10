@@ -4,9 +4,9 @@
 //! image list, not a hand-drawn button per profile: that is what gives selection, hover, keyboard
 //! navigation, a visible focus rectangle and the screen-reader behaviour of a real control.
 //!
-//! Two cues are kept apart on purpose. Which profile the monitor is *in* is a leading state column —
-//! an icon plus the word `Current` — while the row the user is pointing at or has moved to with the
-//! arrow keys is the list view's own selection and focus. Marking the current profile by selecting
+//! Two cues are kept apart on purpose. Which profile the monitor is *in* is a trailing annotation,
+//! while the row the user is pointing at or has moved to with the arrow keys is the list view's own
+//! selection and focus. Native state metadata stays available in a zero-width column. Marking the current profile by selecting
 //! its row would make "what is true" and "what is focused" the same thing, and they are not.
 //!
 //! Pending and failed operations get a short status line at the bottom instead of being appended to
@@ -19,26 +19,27 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateDIBSection, DeleteObject, GetMonitorInfoW, GetStockObject, MonitorFromPoint,
+    CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI:: Controls::{
-    ImageList_Add, ImageList_Create, ImageList_Destroy, InitCommonControlsEx, ICC_LISTVIEW_CLASSES,
-    INITCOMMONCONTROLSEX, LVCOLUMNW, LVITEMW, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    ImageList_Add, ImageList_Create, ImageList_Destroy, InitCommonControlsEx, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX,
+    LVCOLUMNW, LVITEMW, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
     GetWindowLongPtrW, IsWindow, LoadCursorW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, CS_DROPSHADOW, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOW, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOW, WNDCLASSEXW, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::win::wide::to_wide;
+use crate::win::theme;
 
 /// Controls the flyout creates.
 const TITLE_ID: i32 = 1;
@@ -54,7 +55,7 @@ const WM_APP: u32 = 0x8000;
 /// Owner to tray: open a flyout for the monitor in `wParam`.
 pub const OPEN: u32 = WM_APP + 40;
 
-/// Apply result: `wParam` is the row index, `lParam` is 0 for success or 1 for failure.
+/// Apply result: row in `wParam`; `lParam` 0 verified, 1 failed, 2 pending, 3 unverified.
 pub const RESULT: u32 = WM_APP + 41;
 
 // List view messages, from `commctrl.h`.
@@ -74,6 +75,8 @@ const LVS_REPORT: u32 = 0x0001;
 const LVS_SINGLESEL: u32 = 0x0004;
 const LVS_SHOWSELALWAYS: u32 = 0x0008;
 const LVS_NOCOLUMNHEADER: u32 = 0x4000;
+/// The list view must not destroy an image list owned by `Flyout` when the control closes.
+const LVS_SHAREIMAGELISTS: u32 = 0x0040;
 const LVS_EX_FULLROWSELECT: u32 = 0x0000_0020;
 const LVS_EX_SUBITEMIMAGES: u32 = 0x0000_0002;
 const LVS_EX_DOUBLEBUFFER: u32 = 0x0001_0000;
@@ -83,6 +86,12 @@ const LVSIL_SMALL: usize = 1;
 const LVN_KEYDOWN: i32 = -155;
 /// `NM_CLICK`, as it arrives in `NMHDR.code`.
 const NM_CLICK: i32 = -2;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const LVM_SETBKCOLOR: u32 = 0x1001;
+const LVM_SETTEXTCOLOR: u32 = 0x1024;
+const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 
@@ -92,6 +101,8 @@ const VK_ESCAPE: usize = 0x1B;
 pub enum State {
     /// The profile this monitor is verified to be in.
     Current,
+    /// Writes were acknowledged, but readback did not confirm the requested profile.
+    Unverified,
     /// Nothing known about this profile and this monitor.
     Normal,
     /// A request is in flight.
@@ -142,6 +153,7 @@ pub fn item_text(name: &str, _state: &State) -> String {
 pub fn marker_text(state: &State) -> &'static str {
     match state {
         State::Current => "Current",
+        State::Unverified => "Unverified",
         _ => "",
     }
 }
@@ -151,6 +163,7 @@ pub fn status_text(state: &State, name: &str) -> String {
     match state {
         State::Normal | State::Current => String::new(),
         State::Pending => format!("Applying {name}\u{2026}"),
+        State::Unverified => format!("{name}: writes acknowledged, but readback did not match (unverified)"),
         State::Failed(reason) => format!("{name}: {reason}"),
     }
 }
@@ -162,8 +175,12 @@ pub fn status_text(state: &State, name: &str) -> String {
 /// the bottom-right corner of a display with a taskbar still yields an entirely visible popup.
 /// Negative desktop coordinates need no special case: the arithmetic is signed throughout.
 pub fn place(anchor: RECT, width: i32, height: i32, work: RECT) -> (i32, i32) {
-    let below = anchor.bottom;
-    let above = anchor.top - height;
+    place_with_gap(anchor, width, height, work, 12)
+}
+
+fn place_with_gap(anchor: RECT, width: i32, height: i32, work: RECT, gap: i32) -> (i32, i32) {
+    let below = anchor.bottom + gap;
+    let above = anchor.top - height - gap;
     let y = if below + height <= work.bottom {
         below
     } else if above >= work.top {
@@ -171,8 +188,8 @@ pub fn place(anchor: RECT, width: i32, height: i32, work: RECT) -> (i32, i32) {
     } else {
         below
     };
-    let x = clamp(anchor.left, work.left, work.right - width);
-    let y = clamp(y, work.top, work.bottom - height);
+    let x = clamp(anchor.left, work.left + gap, work.right - width - gap);
+    let y = clamp(y, work.top + gap, work.bottom - height - gap);
     (x, y)
 }
 
@@ -193,7 +210,7 @@ struct Metrics {
     gap: i32,
     /// Icon and marker size in pixels.
     icon: i32,
-    /// The leading state column: wide enough for the marker icon and the word `Current`.
+    /// Native state metadata is retained for accessibility, without a visible report column.
     state_column: i32,
 }
 
@@ -201,14 +218,14 @@ impl Metrics {
     fn new(dpi: u32) -> Metrics {
         let scale = |px: i32| (px * dpi as i32 + 48) / 96;
         Metrics {
-            width: scale(300),
+            width: scale(340),
             margin: scale(12),
             title_height: scale(24),
-            row_height: scale(26),
+            row_height: scale(36),
             status_height: scale(20),
             gap: scale(6),
-            icon: scale(16),
-            state_column: scale(84),
+            icon: scale(32),
+            state_column: 0,
         }
     }
 
@@ -236,6 +253,9 @@ impl Metrics {
 /// The open popup.
 pub struct Flyout {
     window: HWND,
+    /// Original shell icon rectangle, not the popup rectangle.
+    anchor: Option<RECT>,
+    title: HWND,
     list: HWND,
     status: HWND,
     /// The image list: 0 is blank, 1 is the current marker, then one per profile icon.
@@ -292,14 +312,65 @@ unsafe extern "system" fn flyout_proc(
     };
 
     match message {
+        0x000F => {
+            let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+            let dc = windows_sys::Win32::Graphics::Gdi::BeginPaint(window, &mut ps);
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut rect);
+            let brush = theme::brush(dc, theme::BORDER, theme::TEXT);
+            windows_sys::Win32::Graphics::Gdi::FrameRect(dc, &rect, brush);
+            windows_sys::Win32::Graphics::Gdi::EndPaint(window, &ps);
+            0
+        }
+        WM_ERASEBKGND => {
+            let dc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut client);
+            let brush = theme::colorref(theme::WINDOW);
+            let brush = windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(brush);
+            if !brush.is_null() {
+                windows_sys::Win32::Graphics::Gdi::FillRect(dc, &client, brush);
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(brush as *mut c_void);
+            }
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+            let dc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+            theme::surface_brush(dc) as isize
+        }
         // Losing the foreground closes the popup: it is one click away, and a popup that stays behind
         // other windows is a stray window. `WM_ACTIVATE` with an inactive, non-minimised state is a
         // click elsewhere, which is the documented dismissal gesture for a tray flyout.
         0x0006 => {
             let activated = (wparam & 0xFFFF) as u32;
             if activated == 0 {
+                let mut pointer = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pointer);
+                if flyout.anchor.is_some_and(|anchor| pointer.x >= anchor.left && pointer.x < anchor.right
+                    && pointer.y >= anchor.top && pointer.y < anchor.bottom) {
+                    // Explorer takes the foreground on mouse-down, before NIN_SELECT on release.
+                    // Hide immediately but retain this popup until the shell callback consumes the
+                    // close gesture. This survives intervening publications, without a timing guess.
+                    ShowWindow(window, 0);
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(window, 0x7001, 50, None);
+                } else {
+                    DestroyWindow(window);
+                }
+            }
+            0
+        }
+        0x0113 if wparam == 0x7001 => {
+            // An aborted tray press has no SELECT callback. Keep the hidden popup only
+            // while the physical press is in flight; a queued release callback runs before
+            // this low-priority timer, so it can still consume the close gesture.
+            if windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) >= 0 {
+                windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(window, 0x7001);
                 DestroyWindow(window);
             }
+            0
+        }
+        0x0111 if wparam as u16 as i32 == super::chrome::CLOSE => {
+            DestroyWindow(window);
             0
         }
         0x0100 => {
@@ -320,13 +391,62 @@ unsafe extern "system" fn flyout_proc(
                 return 0;
             }
             match header.code as i32 {
+                -12 => {
+                    // Keep native list semantics and accessible state metadata, but paint the
+                    // state as a quiet trailing annotation on an action, not a report column.
+                    let draw = &*(lparam as *const windows_sys::Win32::UI::Controls::NMLVCUSTOMDRAW);
+                    match draw.nmcd.dwDrawStage {
+                        1 => 0x20,
+                        0x10001 => {
+                            // Native selection state remains accessible, but never asks User32
+                            // to paint the system-blue highlight over the themed action row.
+                            let draw = &mut *(lparam as *mut windows_sys::Win32::UI::Controls::NMLVCUSTOMDRAW);
+                            draw.nmcd.uItemState &= !(0x0001 | 0x0010); // CDIS_SELECTED | CDIS_FOCUS
+                            draw.clrText = theme::colorref(theme::TEXT);
+                            draw.clrTextBk = theme::colorref(theme::SURFACE);
+                            0x10 | 0x0002 // postpaint + CDRF_NEWFONT
+                        }
+                        0x10002 => {
+                            let state = SendMessageW(flyout.list, 0x102C, draw.nmcd.dwItemSpec, 1);
+                            if state & 1 != 0 && SendMessageW(flyout.list, 0x0129, 0, 0) & 1 == 0 {
+                                let mut focus = draw.nmcd.rc;
+                                windows_sys::Win32::Graphics::Gdi::InflateRect(&mut focus, -2, -2);
+                                let brush = theme::brush(draw.nmcd.hdc, theme::ACCENT, theme::TEXT);
+                                windows_sys::Win32::Graphics::Gdi::FrameRect(draw.nmcd.hdc, &focus, brush);
+                            }
+                            if let Some(item) = flyout.items.get(draw.nmcd.dwItemSpec) {
+                                let label = marker_text(&item.state);
+                                if !label.is_empty() {
+                                    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window).max(96);
+                                    let mut rect = draw.nmcd.rc;
+                                    rect.right -= (10 * dpi / 96) as i32;
+                                    rect.left = rect.right - (90 * dpi / 96) as i32;
+                                    theme::muted_brush(draw.nmcd.hdc);
+                                    let text = to_wide(label);
+                                    windows_sys::Win32::Graphics::Gdi::DrawTextW(draw.nmcd.hdc,
+                                        text.as_ptr(), -1, &mut rect, 0x0002 | 0x0004 | 0x0020 | 0x0800);
+                                }
+                            }
+                            0
+                        }
+                        _ => 0,
+                    }
+                }
                 NM_CLICK => {
+                    SendMessageW(window, 0x0127, 1 | (1 << 16), 0); // mouse hides keyboard focus only
                     let item = &*(lparam as *const NMITEMACTIVATE);
                     activ(flyout, item.iItem);
                     0
                 }
                 LVN_KEYDOWN => {
+                    SendMessageW(window, 0x0127, 2 | (1 << 16), 0);
                     let key = &*(lparam as *const NMLVKEYDOWN);
+                    // The list owns keyboard focus, so its Escape notification must dismiss the
+                    // popup too; WM_KEYDOWN on the parent alone cannot receive that key.
+                    if key.wVKey as usize == VK_ESCAPE {
+                        DestroyWindow(window);
+                        return 0;
+                    }
                     if key.wVKey as usize == VK_RETURN {
                         let focused = SendMessageW(
                             flyout.list,
@@ -412,8 +532,7 @@ unsafe fn add_control(
         std::ptr::null_mut(),
     );
     if !control.is_null() {
-        let font = GetStockObject(windows_sys::Win32::Graphics::Gdi::DEFAULT_GUI_FONT as i32);
-        SendMessageW(control, 0x0030, font as WPARAM, 1);
+        theme::apply_font(control);
     }
     control
 }
@@ -446,6 +565,74 @@ unsafe fn dib(bitmap: &crate::tray::Bitmap) -> Option<(HBITMAP, *mut c_void)> {
         bitmap.pixels.len(),
     );
     Some((colour, bits))
+}
+
+/// Supply the legacy AND mask as well as alpha: common-controls without v6 activation
+/// ignores alpha and treats a null mask as an opaque rectangle.
+unsafe fn add_image(images: isize, bitmap: &crate::tray::Bitmap) {
+    use windows_sys::Win32::Graphics::Gdi::CreateBitmap;
+    if let Some((colour, _)) = dib(bitmap) {
+        let stride = ((bitmap.width as usize + 15) / 16) * 2;
+        let mut mask_bits = vec![0u8; stride * bitmap.height as usize];
+        for y in 0..bitmap.height as usize {
+            for x in 0..bitmap.width as usize {
+                if bitmap.pixels[(y * bitmap.width as usize + x) * 4 + 3] == 0 {
+                    mask_bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        let mask = CreateBitmap(bitmap.width as i32, bitmap.height as i32, 1, 1,
+            mask_bits.as_ptr() as *const c_void);
+        ImageList_Add(images, colour, mask);
+        if !mask.is_null() { DeleteObject(mask); }
+        DeleteObject(colour);
+    }
+}
+
+fn profile_bitmap(name: &str, size: u32) -> crate::tray::Bitmap {
+    // Original 24-unit outline artwork, inset within the row's 32-unit hit target.
+    // This deliberately does not reuse the tray's coloured, filled silhouettes.
+    let mut lines: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut path = |points: &[(f32, f32)]| {
+        for pair in points.windows(2) { lines.push((pair[0].0, pair[0].1, pair[1].0, pair[1].1)); }
+    };
+    match name {
+        "day" | "sun" | "dawn" | "dusk" => {
+            for step in 0..24 {
+                let a = step as f32 * std::f32::consts::TAU / 24.0;
+                let b = (step + 1) as f32 * std::f32::consts::TAU / 24.0;
+                path(&[(12.0 + a.cos()*4.0, 12.0 + a.sin()*4.0), (12.0 + b.cos()*4.0, 12.0 + b.sin()*4.0)]);
+            }
+            for step in 0..8 {
+                let a = step as f32 * std::f32::consts::TAU / 8.0;
+                path(&[(12.0+a.cos()*7.0,12.0+a.sin()*7.0),(12.0+a.cos()*9.0,12.0+a.sin()*9.0)]);
+            }
+            if matches!(name, "dawn" | "dusk") { path(&[(3.0,19.0),(21.0,19.0)]); }
+        }
+        "night" | "moon" => path(&[(15.0,3.0),(10.0,4.0),(6.0,8.0),(5.0,13.0),(8.0,18.0),(13.0,20.0),(18.0,18.0),(21.0,14.0),(16.0,15.0),(12.0,12.0),(11.0,8.0),(15.0,3.0)]),
+        "coding" => { path(&[(8.0,6.0),(3.0,12.0),(8.0,18.0)]); path(&[(16.0,6.0),(21.0,12.0),(16.0,18.0)]); path(&[(14.0,4.0),(10.0,20.0)]); }
+        "reading" | "book" => { path(&[(12.0,6.0),(7.0,4.0),(3.0,5.0),(3.0,18.0),(7.0,17.0),(12.0,19.0),(17.0,17.0),(21.0,18.0),(21.0,5.0),(17.0,4.0),(12.0,6.0),(12.0,19.0)]); }
+        "work" => { path(&[(3.0,8.0),(21.0,8.0),(21.0,20.0),(3.0,20.0),(3.0,8.0)]); path(&[(8.0,8.0),(8.0,4.0),(16.0,4.0),(16.0,8.0)]); path(&[(3.0,12.0),(12.0,15.0),(21.0,12.0)]); }
+        "eco" => { path(&[(4.0,20.0),(17.0,7.0)]); path(&[(6.0,17.0),(4.0,12.0),(7.0,6.0),(20.0,3.0),(18.0,16.0),(12.0,20.0),(6.0,17.0)]); }
+        "movie" => { path(&[(4.0,4.0),(20.0,4.0),(20.0,20.0),(4.0,20.0),(4.0,4.0)]); path(&[(10.0,8.0),(16.0,12.0),(10.0,16.0),(10.0,8.0)]); }
+        "gaming" => { path(&[(7.0,7.0),(17.0,7.0),(21.0,17.0),(18.0,19.0),(14.0,15.0),(10.0,15.0),(6.0,19.0),(3.0,17.0),(7.0,7.0)]); path(&[(6.0,11.0),(10.0,11.0)]); path(&[(8.0,9.0),(8.0,13.0)]); path(&[(16.0,10.0),(17.0,11.0)]); }
+        "custom" => { for (y, knob) in [(6.0,9.0),(12.0,16.0),(18.0,7.0)] { path(&[(3.0,y),(21.0,y)]); path(&[(knob,y-2.0),(knob,y+2.0)]); } }
+        "focus" => { for (x,y,sx,sy) in [(3.0,3.0,1.0,1.0),(21.0,3.0,-1.0,1.0),(3.0,21.0,1.0,-1.0),(21.0,21.0,-1.0,-1.0)] { path(&[(x,y+sy*5.0),(x,y),(x+sx*5.0,y)]); } }
+        "photo" => { path(&[(3.0,7.0),(8.0,7.0),(10.0,4.0),(15.0,4.0),(17.0,7.0),(21.0,7.0),(21.0,20.0),(3.0,20.0),(3.0,7.0)]); path(&[(9.0,10.0),(16.0,10.0),(16.0,17.0),(9.0,17.0),(9.0,10.0)]); }
+        _ => { path(&[(3.0,4.0),(21.0,4.0),(21.0,17.0),(3.0,17.0),(3.0,4.0)]); path(&[(12.0,17.0),(12.0,21.0)]); path(&[(8.0,21.0),(16.0,21.0)]); }
+    }
+    let mut bitmap = crate::tray::Bitmap { width: size, height: size, pixels: vec![0; (size*size*4) as usize] };
+    for y in 0..size { for x in 0..size {
+        let px = (x as f32 + 0.5) * 32.0 / size as f32 - 4.0;
+        let py = (y as f32 + 0.5) * 32.0 / size as f32 - 4.0;
+        let hit = lines.iter().any(|&(ax,ay,bx,by)| {
+            let dx=bx-ax; let dy=by-ay;
+            let t=(((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
+            (px-ax-t*dx).powi(2)+(py-ay-t*dy).powi(2) <= 0.75f32.powi(2)
+        });
+        if hit { let offset=((y*size+x)*4) as usize; bitmap.pixels[offset..offset+4].copy_from_slice(&[theme::TEXT.2,theme::TEXT.1,theme::TEXT.0,255]); }
+    } }
+    bitmap
 }
 
 /// The marker: a filled dot on a transparent square, the same accent colour at every size.
@@ -512,6 +699,8 @@ impl Flyout {
 
             let mut flyout = Box::new(Flyout {
                 window: std::ptr::null_mut(),
+                anchor,
+                title: std::ptr::null_mut(),
                 list: std::ptr::null_mut(),
                 status: std::ptr::null_mut(),
                 images: 0,
@@ -527,7 +716,7 @@ impl Flyout {
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class_name.as_ptr(),
                 title.as_ptr(),
-                WS_POPUP | WS_BORDER,
+                WS_POPUP,
                 0,
                 0,
                 width,
@@ -542,27 +731,33 @@ impl Flyout {
             }
             flyout.window = window;
 
-            add_control(
+            let title_control = add_control(
                 window,
                 "STATIC",
                 &content.title,
                 0,
                 metrics.margin,
                 metrics.title_top(),
-                width - 2 * metrics.margin,
+                width - 2 * metrics.margin - metrics.title_height,
                 metrics.title_height,
                 TITLE_ID,
             );
+            flyout.title = title_control;
+            theme::apply_native_control(title_control);
+            let close = add_control(window, "BUTTON", "Close window", WS_TABSTOP,
+                width - metrics.margin - metrics.title_height, metrics.title_top(),
+                metrics.title_height, metrics.title_height, super::chrome::CLOSE);
+            theme::apply_native_control(close);
 
             let list = add_control(
                 window,
                 LISTVIEW_CLASS,
-                "",
+                &content.title,
                 LVS_REPORT
                     | LVS_SINGLESEL
                     | LVS_SHOWSELALWAYS
                     | LVS_NOCOLUMNHEADER
-                    | WS_BORDER
+                    | LVS_SHAREIMAGELISTS
                     | WS_TABSTOP,
                 metrics.margin,
                 metrics.list_top(),
@@ -575,6 +770,10 @@ impl Flyout {
                 return None;
             }
             flyout.list = list;
+            theme::apply_native_control(list);
+            SendMessageW(list, LVM_SETBKCOLOR, 0, theme::colorref(theme::SURFACE) as isize);
+            SendMessageW(list, LVM_SETTEXTCOLOR, 0, theme::colorref(theme::TEXT) as isize);
+            SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, theme::colorref(theme::SURFACE) as isize);
             SendMessageW(
                 list,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -597,25 +796,15 @@ impl Flyout {
             }
             flyout.images = images;
             for bitmap in [marker_bitmap(size)] {
-                if let Some((colour, _)) = dib(&bitmap) {
-                    ImageList_Add(images as isize, colour, std::ptr::null_mut());
-                    DeleteObject(colour as *mut c_void);
-                }
+                add_image(images, &bitmap);
             }
             for item in &content.items {
-                let bitmap = crate::tray::render(
-                    crate::tray::Glyph::from_name(&item.icon),
-                    None,
-                    size,
-                );
-                if let Some((colour, _)) = dib(&bitmap) {
-                    ImageList_Add(images as isize, colour, std::ptr::null_mut());
-                    DeleteObject(colour as *mut c_void);
-                }
+                let bitmap = profile_bitmap(&item.icon, size);
+                add_image(images, &bitmap);
             }
             SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL, images);
 
-            // Two columns: the state marker, then the profile with its icon.
+            // Hidden native state metadata, then the full-width profile action with its line icon.
             for (index, (label, width)) in [
                 ("", metrics.state_column),
                 ("Profile", width - 2 * metrics.margin - metrics.state_column - 4),
@@ -682,6 +871,8 @@ impl Flyout {
                 STATUS_ID,
             );
             flyout.status = status;
+            theme::apply_native_control(status);
+            theme::apply_window(window);
 
             // The anchor is the icon rectangle when the shell can report one, and the pointer
             // otherwise, which is where the user just clicked.
@@ -705,7 +896,7 @@ impl Flyout {
                 right: GetSystemMetrics(SM_CXSCREEN),
                 bottom: GetSystemMetrics(SM_CYSCREEN),
             });
-            let (x, y) = place(anchor_rect, width, height, work);
+            let (x, y) = place_with_gap(anchor_rect, width, height, work, (12 * dpi / 96) as i32);
 
             SetWindowPos(
                 window,
@@ -716,10 +907,12 @@ impl Flyout {
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            ShowWindow(window, SW_SHOW);
-            // The popup needs the foreground to receive the keyboard and to notice focus loss.
-            SetForegroundWindow(window);
-            SetFocus(list);
+            if !cfg!(test) {
+                ShowWindow(window, SW_SHOW);
+                // The popup needs the foreground to receive the keyboard and to notice focus loss.
+                SetForegroundWindow(window);
+                SetFocus(list);
+            }
             Some(flyout)
         }
     }
@@ -734,6 +927,22 @@ impl Flyout {
 
     /// Replace one row's state: the leading marker and the status line, never the profile name.
     pub fn set_state(&mut self, index: usize, state: State) {
+        if index >= self.items.len() && !(index == usize::MAX && state == State::Pending) {
+            return;
+        }
+        if state == State::Pending {
+            // Once writes start, the old readback is no longer a current-state guarantee.
+            // Update the native marker too, without touching the list's focus or selection.
+            for previous in 0..self.items.len() {
+                if previous != index && self.items[previous].state == State::Current {
+                    self.set_state(previous, State::Normal);
+                }
+            }
+            if index == usize::MAX {
+                self.set_status("Applying profile; outcome pending.");
+                return;
+            }
+        }
         let Some(item) = self.items.get_mut(index) else {
             return;
         };
@@ -841,6 +1050,212 @@ unsafe fn work_area(monitor: HMONITOR) -> Option<RECT> {
 mod tests {
     use super::*;
 
+    fn fixture_content() -> Content {
+        Content { title: "Profiles".into(), items: vec![
+            Item { id: "day".into(), name: "Day".into(), icon: "sun".into(), state: State::Current },
+            Item { id: "night".into(), name: "Night".into(), icon: "moon".into(), state: State::Normal },
+            Item { id: "reading".into(), name: "Reading".into(), icon: "book".into(), state: State::Normal },
+        ] }
+    }
+
+    fn fixture() -> Box<Flyout> {
+        crate::win::ui::init_dpi();
+        Flyout::open(std::ptr::null_mut(), Some(RECT {left: 700, top: 400, right: 720, bottom: 420}),
+            fixture_content(), 0, std::ptr::null_mut(), |_, _, _| {}).expect("native flyout fixture")
+    }
+
+    #[test]
+    fn flyout_icons_are_monochrome_line_art_not_tray_silhouettes() {
+        for name in ["day", "night", "reading", "coding", "work", "eco"] {
+            let icon = profile_bitmap(name, 32);
+            assert!(icon.painted() > 15);
+            assert_ne!(icon.pixels, crate::tray::render(crate::tray::Glyph::from_name(name), None, 32).pixels);
+            for pixel in icon.pixels.chunks_exact(4).filter(|pixel| pixel[3] > 0) {
+                assert_eq!(&pixel[..3], &[theme::TEXT.2, theme::TEXT.1, theme::TEXT.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_actions_do_not_reserve_a_leading_state_column() {
+        let flyout = fixture();
+        let mut column: LVCOLUMNW = unsafe { std::mem::zeroed() };
+        column.mask = 2;
+        unsafe { SendMessageW(flyout.list, 0x105F, 0, &mut column as *mut _ as isize); }
+        assert_eq!(column.cx, 0, "state metadata must not consume a report-style column");
+        assert!(Metrics::new(96).row_height >= 32, "profile actions need comfortable pointer targets");
+    }
+
+    #[test]
+    fn popup_floats_twelve_logical_pixels_from_taskbar() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let anchor = RECT { left: 1860, top: 1044, right: 1880, bottom: 1064 };
+        assert_eq!(place(anchor, 300, 200, work).1 + 200, work.bottom - 12);
+    }
+
+    #[test]
+    fn native_images_preserve_transparent_pixels_on_light_and_dark_backgrounds() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, SelectObject};
+        use windows_sys::Win32::UI::Controls::ImageList_Draw;
+        let flyout = fixture();
+        let size = Metrics::new(unsafe { GetDpiForSystem() }.max(96)).icon as u32;
+        let sources = std::iter::once(marker_bitmap(size)).chain(fixture_content().items.iter()
+            .map(|item| profile_bitmap(&item.icon, size)))
+            .collect::<Vec<_>>();
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            for background in [[247u8, 243, 239, 255], [31u8, 27, 23, 255]] {
+                for (image, source) in sources.iter().enumerate() {
+                    let canvas = crate::tray::Bitmap { width: size, height: size,
+                        pixels: background.repeat((size * size) as usize) };
+                    let (bitmap, bits) = dib(&canvas).unwrap();
+                    let previous = SelectObject(dc, bitmap);
+                    assert_ne!(ImageList_Draw(flyout.images, image as i32, dc, 0, 0, 1), 0);
+                    let output = std::slice::from_raw_parts(bits as *const u8, canvas.pixels.len());
+                    let mut changed_transparent = 0;
+                    for (original, drawn) in source.pixels.chunks_exact(4).zip(output.chunks_exact(4)) {
+                        if original[3] == 0 && drawn[..3] != background[..3] {
+                            changed_transparent += 1;
+                        }
+                    }
+                    SelectObject(dc, previous);
+                    DeleteObject(bitmap);
+                    assert_eq!(changed_transparent, 0,
+                        "native image {image} paints transparent pixels over {background:?}");
+                }
+            }
+            DeleteDC(dc);
+        }
+        // The tray-size path uses the same image-list importer, including WORD-aligned
+        // monochrome scanlines at widths that are not a multiple of sixteen.
+        for size in [16, 20, 32] {
+            for name in ["monitor", "custom", "day", "night", "dawn", "dusk", "coding",
+                "reading", "movie", "gaming", "work", "presentation", "photo", "eco", "focus"] {
+                let source = crate::tray::render(crate::tray::Glyph::from_name(name), None, size);
+                unsafe {
+                    let images = ImageList_Create(size as i32, size as i32, 0x21, 1, 0);
+                    assert_ne!(images, 0);
+                    add_image(images, &source);
+                    let background = [241u8, 239, 237, 255];
+                    let canvas = crate::tray::Bitmap { width: size, height: size,
+                        pixels: background.repeat((size * size) as usize) };
+                    let (bitmap, bits) = dib(&canvas).unwrap();
+                    let dc = CreateCompatibleDC(std::ptr::null_mut());
+                    let previous = SelectObject(dc, bitmap);
+                    assert_ne!(ImageList_Draw(images, 0, dc, 0, 0, 1), 0);
+                    let output = std::slice::from_raw_parts(bits as *const u8, canvas.pixels.len());
+                    let preserved = source.pixels.chunks_exact(4).zip(output.chunks_exact(4))
+                        .all(|(src, dst)| src[3] != 0 || dst[..3] == background[..3]);
+                    let visible = output.chunks_exact(4).any(|pixel| pixel[..3] != background[..3]);
+                    SelectObject(dc, previous);
+                    DeleteObject(bitmap);
+                    DeleteDC(dc);
+                    ImageList_Destroy(images);
+                    assert!(preserved && visible, "{name} at {size}px must be visible without an opaque background");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_image_list_remains_owned_by_flyout_after_native_window_destruction() {
+        use windows_sys::Win32::UI::Controls::ImageList_GetImageCount;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GWL_STYLE;
+
+        let flyout = fixture();
+        unsafe {
+            // Flyout::drop owns this handle even when Escape destroys the native window first.
+            assert_ne!(GetWindowLongPtrW(flyout.list, GWL_STYLE) as u32 & 0x0040, 0,
+                "LVS_SHAREIMAGELISTS must prevent the list view from freeing Flyout's image list");
+            assert_ne!(DestroyWindow(flyout.window), 0);
+            assert_eq!(ImageList_GetImageCount(flyout.images), (IMAGES_FIXED + flyout.items.len()) as i32,
+                "native window destruction must leave the image list alive until Flyout::drop");
+        }
+    }
+
+    #[test]
+    fn the_native_profile_list_has_a_name() {
+        let flyout = fixture();
+        let mut text = [0u16; 128];
+        let length = unsafe {windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(flyout.list, text.as_mut_ptr(), text.len() as i32)};
+        assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "Profiles");
+    }
+
+    #[test]
+    fn deactivation_away_from_tray_anchor_destroys_the_popup() {
+        let flyout = Flyout::open(std::ptr::null_mut(),
+            Some(RECT { left: -30000, top: -30000, right: -29980, bottom: -29980 }),
+            fixture_content(), 0, std::ptr::null_mut(), |_, _, _| panic!("dismissal cannot apply")).unwrap();
+        unsafe { SendMessageW(flyout.window, 0x0006, 0, 0); }
+        assert!(!flyout.is_open(), "ordinary focus loss must not retain an actionable popup");
+    }
+
+    #[test]
+    fn escape_from_the_focused_list_dismisses_without_choosing() {
+        fn choose(user: *mut c_void, _: usize, _: usize) { unsafe { *(user as *mut bool) = true; } }
+        let mut chosen = false;
+        let flyout = Flyout::open(std::ptr::null_mut(), None, fixture_content(), 0,
+            &mut chosen as *mut _ as *mut c_void, choose).unwrap();
+        unsafe {SendMessageW(flyout.list, 0x0100, VK_ESCAPE, 0);}
+        assert!(!flyout.is_open(), "Escape on the list must dismiss its popup");
+        assert!(!chosen, "dismissal must never apply a profile");
+    }
+
+    #[test]
+    fn list_arrow_and_enter_choose_the_focused_row_not_the_current_profile() {
+        fn choose(user: *mut c_void, monitor: usize, row: usize) { unsafe {*(user as *mut Option<(usize, usize)>) = Some((monitor, row));} }
+        let mut chosen = None;
+        let flyout = Flyout::open(std::ptr::null_mut(), None, fixture_content(), 7,
+            &mut chosen as *mut _ as *mut c_void, choose).unwrap();
+        unsafe {
+            let control = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11);
+            let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10);
+            let alt = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x12);
+            SendMessageW(flyout.list, 0x0100, 0x28, 0); // VK_DOWN reaches the real list-view control.
+            assert_eq!(SendMessageW(flyout.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize), 1,
+                "Down must move focus; modifier state: ctrl={control}, shift={shift}, alt={alt}; list alive={}", IsWindow(flyout.list));
+            assert_eq!(flyout.items[0].state, State::Current);
+            SendMessageW(flyout.list, 0x0100, VK_RETURN, 0);
+        }
+        assert_eq!(chosen, Some((7usize, 1usize)));
+    }
+
+    #[test]
+    fn pending_clears_previous_current_marker_without_moving_keyboard_focus() {
+        let mut flyout = fixture();
+        flyout.set_state(1, State::Pending);
+        assert_eq!(flyout.items[0].state, State::Normal,
+            "a profile being written invalidates the previous verified current state");
+        unsafe {
+            let mut row: LVITEMW = std::mem::zeroed();
+            row.mask = LVIF_IMAGE;
+            row.iItem = 0;
+            assert_ne!(SendMessageW(flyout.list, 0x104B, 0, &mut row as *mut _ as isize), 0);
+            assert_eq!(row.iImage, IMAGE_NONE, "the native current marker must clear too");
+            assert_eq!(SendMessageW(flyout.list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize), 0,
+                "pending must not select or focus the requested profile");
+        }
+        assert_eq!(flyout.items[1].state, State::Pending);
+    }
+
+    #[test]
+    fn pending_without_a_known_row_clears_current_marker_and_reports_generic_progress() {
+        let mut flyout = fixture();
+        flyout.set_state(usize::MAX, State::Pending);
+        assert_eq!(flyout.items[0].state, State::Normal);
+        let mut text = [0u16; 128];
+        let length = unsafe {windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(
+            flyout.status, text.as_mut_ptr(), text.len() as i32)};
+        assert_eq!(String::from_utf16_lossy(&text[..length as usize]), "Applying profile; outcome pending.");
+    }
+
+    #[test]
+    fn native_flyout_metadata() {
+        let flyout = fixture();
+        unsafe { crate::win::ui::emit_control_metadata("flyout", flyout.window); }
+    }
+
     const WORK: RECT = RECT {
         left: 0,
         top: 0,
@@ -899,7 +1314,7 @@ mod tests {
             right: 120,
             bottom: 40,
         };
-        assert_eq!(place(anchor, 260, 200, WORK), (100, 40));
+        assert_eq!(place(anchor, 260, 200, WORK), (100, 52));
     }
 
     #[test]
@@ -922,10 +1337,9 @@ mod tests {
         assert!(x + 260 <= work.right, "x={x}");
         assert!(y + 200 <= work.bottom, "y={y}");
         assert!(y >= work.top);
-        // Above the icon, and then pulled up again because the icon itself hangs below the work
-        // area, so the popup ends flush with the bottom of it rather than under the taskbar.
+        // Above the icon, with a visible floating gap from the work-area/taskbar edge.
         assert!(y < anchor.top, "y={y}");
-        assert_eq!(y, work.bottom - 200);
+        assert_eq!(y, work.bottom - 200 - 12);
     }
 
     #[test]
@@ -944,7 +1358,7 @@ mod tests {
             bottom: -160,
         };
         let (x, y) = place(anchor, 260, 200, work);
-        assert_eq!((x, y), (-1900, -160));
+        assert_eq!((x, y), (-1900, -148));
     }
 
     #[test]
@@ -962,16 +1376,16 @@ mod tests {
             bottom: 520,
         };
         let (x, y) = place(anchor, 260, 900, work);
-        assert_eq!(x, 800 - 260);
-        assert_eq!(y, 0);
+        assert_eq!(x, 800 - 260 - 12);
+        assert_eq!(y, 12);
     }
 
     #[test]
     fn metrics_scale_with_dpi() {
         let low = Metrics::new(96);
         let high = Metrics::new(192);
-        assert_eq!(low.width, 300);
-        assert_eq!(high.width, 600);
+        assert_eq!(low.width, 340);
+        assert_eq!(high.width, 680);
         assert!(high.height(3) > low.height(3));
         // The rows fit inside the window at either scale, with room for the status line.
         for metrics in [Metrics::new(96), Metrics::new(144), Metrics::new(192)] {

@@ -11,20 +11,20 @@
 //! calls [`Settings::set_snapshot`] with what the coordinator ended up holding; a refused save
 //! therefore cannot leave the window claiming a value that was never written.
 //!
-//! One row is honest about a missing feature: this build registers no logon entry, so the startup
-//! checkbox is shown and disabled instead of offering a promise it cannot keep.
+//! Startup uses a separately installed owner callback; without it the control stays disabled. Its
+//! check state always follows the effective registration snapshot, not a speculative preference.
 
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    FillRect, GetMonitorInfoW, HDC, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateDialogIndirectParamW, DestroyWindow, GetDlgItem, GetSystemMetrics, GetWindowLongPtrW,
+    CreateDialogIndirectParamW, DestroyWindow, GetClientRect, GetDlgItem, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, IsWindow, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, DLGTEMPLATE, GWLP_USERDATA, SM_CXSCREEN, SM_CYSCREEN,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WS_CHILD, WS_VISIBLE,
@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 
 use crate::config::settings::LeftClick;
+use crate::win::theme;
 use crate::win::wide::to_wide;
 
 // ---------------------------------------------------------------------------
@@ -46,7 +47,9 @@ pub const OPEN_PROFILES: i32 = 104;
 pub const RELOAD_PROFILES: i32 = 105;
 pub const OPEN_REPOSITORY: i32 = 106;
 /// `IDCANCEL`: the close box and Escape both end here.
-pub const CLOSE: i32 = 2;
+pub const CLOSE: i32 = 2; // IDCANCEL
+const STATUS: i32 = 107;
+const SUMMARY: i32 = 108;
 
 // Dialog and control styles, from `winuser.h` and `commctrl.h`.
 const WS_POPUP: u32 = 0x8000_0000;
@@ -73,6 +76,10 @@ const SS_LEFT: u32 = 0x0000;
 const WM_INITDIALOG: u32 = 0x0110;
 const WM_COMMAND: u32 = 0x0111;
 const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_CTLCOLORBTN: u32 = 0x0135;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLORDLG: u32 = 0x0136;
 const CBN_SELCHANGE: u16 = 1;
 const BN_CLICKED: u16 = 0;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -113,7 +120,7 @@ pub struct Snapshot {
     pub monitors: usize,
     /// How many profiles are loaded.
     pub profiles: usize,
-    /// True when this build registers itself to start at logon.
+    /// True when the expected per-user startup command is actually registered.
     pub start_at_logon: bool,
 }
 
@@ -142,14 +149,9 @@ pub fn left_click_at(index: usize) -> LeftClick {
         .unwrap_or(LeftClick::Cycle)
 }
 
-/// The caption of the startup row. This build does not write a logon entry, and the row says so
-/// instead of offering a checkbox that would do nothing.
-pub fn startup_text(registered: bool) -> String {
-    if registered {
-        String::from("Launch at Windows startup")
-    } else {
-        String::from("Launch at Windows startup (not registered by this build)")
-    }
+/// The option name stays stable whether it is currently enabled or disabled.
+pub fn startup_text(_registered: bool) -> String {
+    String::from("Launch at Windows &startup")
 }
 
 /// The summary line under the controls.
@@ -224,7 +226,7 @@ fn align_dword(out: &mut Vec<u16>) {
 fn combo_style() -> u32 {
     // Not editable: a drop-down list has no edit field at all. The previous build passed 0x0002 here
     // under a comment claiming this constant, which is the defect the test pins down.
-    CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    CBS_DROPDOWNLIST | CBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP | 0x0010 | 0x0200
 }
 
 /// The rows the template holds, in tab order.
@@ -234,71 +236,78 @@ fn items(snapshot: &Snapshot) -> Vec<Item> {
             style: SS_LEFT,
             id: 0,
             class: Class::Static,
-            text: String::from("Left click on the tray icon"),
-            rect: (7, 6, 226, 9),
+            text: String::from("&Left click on the tray icon"),
+            rect: (7, 6, 286, 9),
         },
         Item {
             style: combo_style(),
             id: COMBO,
             class: Class::ComboBox,
             text: String::new(),
-            rect: (7, 17, 226, 64),
+            rect: (7, 17, 286, 64),
         },
         Item {
             style: BS_AUTOCHECKBOX | WS_TABSTOP,
             id: MONITOR_NAME_BOX,
             class: Class::Button,
-            text: String::from("Always show monitor name"),
-            rect: (7, 86, 226, 10),
+            text: String::from("Always show &monitor name"),
+            rect: (7, 38, 286, 10),
         },
         Item {
             style: BS_AUTOCHECKBOX | WS_TABSTOP,
             id: STARTUP_BOX,
             class: Class::Button,
             text: startup_text(snapshot.start_at_logon),
-            rect: (7, 98, 226, 10),
+            rect: (7, 52, 286, 10),
         },
         Item {
             style: SS_LEFT,
-            id: 0,
+            id: SUMMARY,
             class: Class::Static,
             text: summary_text(snapshot.monitors, snapshot.profiles),
-            rect: (7, 110, 226, 9),
+            rect: (7, 72, 286, 9),
         },
         Item {
             style: BS_PUSHBUTTON | WS_TABSTOP,
             id: SELECT_MONITORS,
             class: Class::Button,
-            text: String::from("Select monitors..."),
-            rect: (7, 124, 110, 14),
+            text: String::from("&Select monitors..."),
+            rect: (7, 86, 140, 18),
         },
         Item {
             style: BS_PUSHBUTTON | WS_TABSTOP,
             id: OPEN_PROFILES,
             class: Class::Button,
-            text: String::from("Open profiles directory"),
-            rect: (123, 124, 110, 14),
+            text: String::from("Open profiles &directory"),
+            rect: (153, 86, 140, 18),
         },
         Item {
             style: BS_PUSHBUTTON | WS_TABSTOP,
             id: RELOAD_PROFILES,
             class: Class::Button,
-            text: String::from("Reload profiles"),
-            rect: (7, 141, 110, 14),
+            text: String::from("&Reload profiles"),
+            rect: (7, 108, 140, 18),
         },
         Item {
             style: BS_PUSHBUTTON | WS_TABSTOP,
             id: OPEN_REPOSITORY,
             class: Class::Button,
-            text: String::from("Open repository"),
-            rect: (123, 141, 110, 14),
+            text: String::from("Open re&pository"),
+            rect: (153, 108, 140, 18),
+        },
+        Item {
+            style: SS_LEFT,
+            id: STATUS,
+            class: Class::Static,
+            text: String::new(),
+            rect: (7, 131, 286, 18),
         },
         Item {
             style: BS_DEFPUSHBUTTON | WS_TABSTOP,
             id: CLOSE,
             class: Class::Button,
-            text: String::from("Close"),
-            rect: (158, 162, 75, 14),
+            text: String::from("&Close"),
+            rect: (218, 154, 75, 18),
         },
     ]
 }
@@ -311,6 +320,9 @@ fn items(snapshot: &Snapshot) -> Vec<Item> {
 /// the first time, with `CreateDialogIndirectParamW` returning null and no reason.
 ///
 /// Every item record must start on a `DWORD` boundary; `align_dword` runs before each one.
+const DIALOG_WIDTH: i16 = 306;
+const DIALOG_HEIGHT: i16 = 180;
+
 fn build_template(snapshot: &Snapshot) -> Vec<u16> {
     let rows = items(snapshot);
     let mut out: Vec<u16> = Vec::new();
@@ -325,8 +337,8 @@ fn build_template(snapshot: &Snapshot) -> Vec<u16> {
     push_u16(&mut out, rows.len() as u16);
     push_i16(&mut out, 0); // x
     push_i16(&mut out, 0); // y
-    push_i16(&mut out, 246); // width, dialog units
-    push_i16(&mut out, 184); // height
+    push_i16(&mut out, DIALOG_WIDTH); // width, dialog units
+    push_i16(&mut out, DIALOG_HEIGHT); // height
     push_u16(&mut out, 0); // no menu
     push_u16(&mut out, 0); // default window class
     push_text(&mut out, "broiler settings");
@@ -373,6 +385,7 @@ pub struct Settings {
     user: *mut c_void,
     snapshot: fn(*mut c_void) -> Snapshot,
     apply: fn(*mut c_void, Action) -> bool,
+    startup_apply: Option<fn(*mut c_void, bool) -> bool>,
 }
 
 impl Drop for Settings {
@@ -395,6 +408,38 @@ unsafe extern "system" fn settings_proc(
     lparam: LPARAM,
 ) -> isize {
     match message {
+        0x002C => {
+            let measure = &mut *(lparam as *mut windows_sys::Win32::UI::Controls::MEASUREITEMSTRUCT);
+            if measure.CtlID == COMBO as u32 {
+                measure.itemHeight = (24 * GetDpiForSystem().max(96) + 48) / 96;
+                1
+            } else { 0 }
+        }
+        0x002B => {
+            let draw = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+            if draw.CtlID == COMBO as u32 {
+                super::widgets::draw_combo_item(draw);
+                1
+            } else { 0 }
+        }
+        0x0134 => theme::surface_brush(wparam as HDC) as isize,
+        WM_ERASEBKGND => {
+            let dc = wparam as HDC;
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut client);
+            FillRect(dc, &client, theme::brush(dc, theme::WINDOW, theme::TEXT));
+            1
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => {
+            let dc = wparam as HDC;
+            let control = lparam as HWND;
+            let id = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(control);
+            if id == STATUS {
+                theme::muted_brush(dc) as isize
+            } else {
+                theme::surface_brush(dc) as isize
+            }
+        }
         WM_INITDIALOG => {
             let settings = lparam as *const Settings as *mut Settings;
             SetWindowLongPtrW(window, GWLP_USERDATA, settings as isize);
@@ -417,7 +462,7 @@ unsafe extern "system" fn settings_proc(
                 (COMBO, CBN_SELCHANGE) => {
                     let index = SendMessageW(settings.combo, CB_GETCURSEL, 0, 0) as usize;
                     let chosen = left_click_at(index);
-                    if !(settings.apply)(settings.user, Action::LeftClick(chosen)) {
+                    if !settings.perform(Action::LeftClick(chosen)) {
                         // The write did not happen, so the combo must not claim it did.
                         let stored = (settings.snapshot)(settings.user).left_click;
                         SendMessageW(
@@ -431,7 +476,7 @@ unsafe extern "system" fn settings_proc(
                 }
                 (MONITOR_NAME_BOX, BN_CLICKED) => {
                     let checked = SendMessageW(settings.monitor_name, BM_GETCHECK, 0, 0) == 1;
-                    if !(settings.apply)(settings.user, Action::AlwaysShowMonitorName(checked)) {
+                    if !settings.perform(Action::AlwaysShowMonitorName(checked)) {
                         let stored = (settings.snapshot)(settings.user).always_show_monitor_name;
                         SendMessageW(
                             settings.monitor_name,
@@ -442,20 +487,30 @@ unsafe extern "system" fn settings_proc(
                     }
                     1
                 }
+                (STARTUP_BOX, BN_CLICKED) => {
+                    if let Some(apply) = settings.startup_apply {
+                        let checked = SendMessageW(GetDlgItem(window, STARTUP_BOX), BM_GETCHECK, 0, 0) == 1;
+                        let accepted = apply(settings.user, checked);
+                        let text = if accepted { "" } else { "Startup registration was not saved. The actual state is restored." };
+                        SetWindowTextW(GetDlgItem(window, STATUS), to_wide(text).as_ptr());
+                        settings.show_snapshot(&(settings.snapshot)(settings.user));
+                    }
+                    1
+                }
                 (SELECT_MONITORS, BN_CLICKED) => {
-                    (settings.apply)(settings.user, Action::SelectMonitors);
+                    settings.perform(Action::SelectMonitors);
                     1
                 }
                 (OPEN_PROFILES, BN_CLICKED) => {
-                    (settings.apply)(settings.user, Action::OpenProfiles);
+                    settings.perform(Action::OpenProfiles);
                     1
                 }
                 (RELOAD_PROFILES, BN_CLICKED) => {
-                    (settings.apply)(settings.user, Action::ReloadProfiles);
+                    settings.perform(Action::ReloadProfiles);
                     1
                 }
                 (OPEN_REPOSITORY, BN_CLICKED) => {
-                    (settings.apply)(settings.user, Action::OpenRepository);
+                    settings.perform(Action::OpenRepository);
                     1
                 }
                 // Escape arrives as IDCANCEL; the close box arrives through WM_CLOSE.
@@ -498,6 +553,7 @@ impl Settings {
                 user,
                 snapshot: read,
                 apply,
+                startup_apply: None,
             });
 
             // Deliberately unowned. An owned window inherits its owner's taskbar behaviour, and the
@@ -522,8 +578,13 @@ impl Settings {
             state.window = window;
             state.combo = GetDlgItem(window, COMBO);
             state.monitor_name = GetDlgItem(window, MONITOR_NAME_BOX);
-            // The summary static has no identifier, so it is found by position among the children.
-            state.summary = summary_handle(window);
+            state.summary = GetDlgItem(window, SUMMARY);
+            theme::apply_window(window);
+            for id in [COMBO, STARTUP_BOX, MONITOR_NAME_BOX, SELECT_MONITORS, OPEN_PROFILES,
+                RELOAD_PROFILES, OPEN_REPOSITORY, CLOSE, SUMMARY, STATUS] {
+                theme::apply_native_control(GetDlgItem(window, id));
+                theme::apply_font(GetDlgItem(window, id));
+            }
             // The combo's items exist for the life of the window; its selection and the checkbox state
             // are set from the stored settings now that every handle is real.
             for (index, (label, _)) in left_click_items().iter().enumerate() {
@@ -532,7 +593,9 @@ impl Settings {
             }
             EnableWindow(GetDlgItem(window, STARTUP_BOX), 0);
             state.set_snapshot(snapshot);
-            SetFocus(state.combo);
+            if !cfg!(test) {
+                SetFocus(state.combo);
+            }
 
             let area = work_area_around_cursor().unwrap_or(RECT {
                 left: 0,
@@ -555,8 +618,10 @@ impl Settings {
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            ShowWindow(window, SW_SHOW);
-            SetForegroundWindow(window);
+            if !cfg!(test) {
+                ShowWindow(window, SW_SHOW);
+                SetForegroundWindow(window);
+            }
             Some(state)
         }
     }
@@ -564,10 +629,39 @@ impl Settings {
     /// Show the state the coordinator actually holds, which may differ from what was clicked if the
     /// write failed.
     pub fn set_snapshot(&mut self, snapshot: &Snapshot) {
+        self.show_snapshot(snapshot);
+    }
+
+    /// Install the owner's verified startup-registration operation, enabling the option.
+    pub fn set_startup_handler(&mut self, apply: fn(*mut c_void, bool) -> bool) {
+        self.startup_apply = Some(apply);
+        unsafe { EnableWindow(GetDlgItem(self.window, STARTUP_BOX), 1); }
+        self.show_snapshot(&(self.snapshot)(self.user));
+    }
+
+    fn perform(&self, action: Action) -> bool {
+        let accepted = (self.apply)(self.user, action);
+        let message = match (action, accepted) {
+            (Action::LeftClick(_) | Action::AlwaysShowMonitorName(_), false) => "Setting was not saved. The previous value is restored.",
+            (Action::SelectMonitors, false) => "Monitor selection was not saved. Try again.",
+            (Action::OpenProfiles, false) => "Could not open the profiles directory. Try again.",
+            (Action::ReloadProfiles, false) => "Profiles were not reloaded. The last good list is kept.",
+            (Action::OpenRepository, false) => "Could not open the repository in your browser.",
+            (Action::ReloadProfiles, true) => "Profiles reloaded.",
+            _ => "",
+        };
+        unsafe { SetWindowTextW(GetDlgItem(self.window, STATUS), to_wide(message).as_ptr()); }
+        self.show_snapshot(&(self.snapshot)(self.user));
+        accepted
+    }
+
+    fn show_snapshot(&self, snapshot: &Snapshot) {
         if self.combo.is_null() {
             return;
         }
         unsafe {
+            SendMessageW(GetDlgItem(self.window, STARTUP_BOX), BM_SETCHECK,
+                if snapshot.start_at_logon { BST_CHECKED } else { BST_UNCHECKED }, 0);
             SendMessageW(
                 self.combo,
                 CB_SETCURSEL,
@@ -602,32 +696,6 @@ impl Settings {
     }
 }
 
-/// The static row that carries the summary: the fifth item of the template, the second unlabelled one.
-unsafe fn summary_handle(window: HWND) -> HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindow, GW_CHILD, GW_HWNDNEXT,
-    };
-    // Walk the children in creation order and take the second static with id 0 after the label.
-    let mut found: Vec<HWND> = Vec::new();
-    let mut child = GetWindow(window, GW_CHILD);
-    while !child.is_null() {
-        let class = {
-            let mut buffer = [0u16; 64];
-            let length = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
-                child,
-                buffer.as_mut_ptr(),
-                buffer.len() as i32,
-            );
-            String::from_utf16_lossy(&buffer[..length.max(0) as usize])
-        };
-        if class.eq_ignore_ascii_case("Static") {
-            found.push(child);
-        }
-        child = GetWindow(child, GW_HWNDNEXT);
-    }
-    // The template order is: label, combo, name box, startup box, summary.
-    found.get(1).copied().unwrap_or(std::ptr::null_mut())
-}
 
 unsafe fn work_area_around_cursor() -> Option<RECT> {
     let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -653,6 +721,45 @@ pub fn current_dpi() -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_settings_uses_custom_chrome_and_preserves_close_action() {
+        let settings = Settings::open(std::ptr::null_mut(), &snapshot(), std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        unsafe {
+            let mut outer: RECT = std::mem::zeroed();
+            let mut client: RECT = std::mem::zeroed();
+            GetWindowRect(settings.window, &mut outer);
+            GetClientRect(settings.window, &mut client);
+            assert_eq!(client.right, outer.right - outer.left, "stock nonclient frame must be removed");
+            let close = GetDlgItem(settings.window, 0x7000);
+            assert!(!close.is_null(), "custom caption must expose a native accessible Close button");
+            assert_eq!(window_text(close), "Close window");
+            SendMessageW(settings.window, WM_COMMAND, 0x7000, close as isize);
+            assert_eq!(IsWindow(settings.window), 0);
+        }
+    }
+
+    #[test]
+    fn mouse_press_hides_focus_without_disabling_keyboard_cues() {
+        let settings = Settings::open(std::ptr::null_mut(), &snapshot(), std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        unsafe {
+            let button = GetDlgItem(settings.window, RELOAD_PROFILES as i32);
+            SendMessageW(settings.window, 0x0127, 2 | (1 << 16), 0); // UIS_CLEAR, UISF_HIDEFOCUS
+            SendMessageW(button, 0x0201, 1, (8 << 16) | 8);
+            assert_ne!(SendMessageW(button, 0x0129, 0, 0) & 1, 0, "pointer focus must not draw keyboard selection");
+            SendMessageW(button, 0x0202, 0, (8 << 16) | 8);
+            SendMessageW(settings.window, 0x0127, 2 | (3 << 16), 0);
+            assert_eq!(SendMessageW(button, 0x0129, 0, 0) & 3, 0, "keyboard/Alt cues must remain available");
+        }
+    }
+
+    #[test]
+    fn native_settings_metadata() {
+        crate::win::ui::init_dpi();
+        let mut settings = Settings::open(std::ptr::null_mut(), &snapshot(), std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        settings.set_startup_handler(|_, _| false);
+        unsafe { crate::win::ui::emit_control_metadata("settings", settings.window); }
+    }
+
     fn snapshot() -> Snapshot {
         Snapshot {
             left_click: LeftClick::Flyout,
@@ -660,6 +767,124 @@ mod tests {
             monitors: 1,
             profiles: 2,
             start_at_logon: false,
+        }
+    }
+
+    #[test]
+    fn the_closed_combo_does_not_reserve_its_drop_down_height() {
+        let rows = items(&snapshot());
+        let combo = rows.iter().find(|row| row.id == COMBO).unwrap();
+        let next = rows.iter().find(|row| row.id == MONITOR_NAME_BOX).unwrap();
+        assert!(next.rect.1 - combo.rect.1 <= 24,
+            "closed combo must be followed by the preference, not its 64-DLU drop-down space");
+    }
+
+    fn read_fixture(_: *mut c_void) -> Snapshot { snapshot() }
+    fn reject_fixture(_: *mut c_void, _: Action) -> bool { false }
+    fn window_text(window: HWND) -> String {
+        let mut text = [0u16; 1024];
+        let length = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32) };
+        String::from_utf16_lossy(&text[..length.max(0) as usize])
+    }
+
+    #[test]
+    fn native_amber_combo_keeps_items_and_keyboard_selection() {
+        fn read(user: *mut c_void) -> Snapshot { unsafe { (*(user as *const Snapshot)).clone() } }
+        fn apply(user: *mut c_void, action: Action) -> bool {
+            if let Action::LeftClick(value) = action {
+                unsafe { (*(user as *mut Snapshot)).left_click = value; }
+                true
+            } else { false }
+        }
+        let mut state = snapshot();
+        let user = &mut state as *mut _ as *mut c_void;
+        let settings = Settings::open(std::ptr::null_mut(), &state, user, read, apply).unwrap();
+        unsafe {
+            assert_eq!(SendMessageW(settings.combo, 0x0146, 0, 0), 2, "native item count");
+            SetFocus(settings.combo);
+            SendMessageW(settings.combo, 0x0100, 0x26, 0); // Up selects Cycle from Flyout.
+            assert_eq!(SendMessageW(settings.combo, CB_GETCURSEL, 0, 0), 0);
+            assert_eq!(state.left_click, LeftClick::Cycle);
+            SendMessageW(settings.combo, 0x014F, 1, 0); // CB_SHOWDROPDOWN
+            let mut info: windows_sys::Win32::UI::Controls::COMBOBOXINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of_val(&info) as u32;
+            assert_ne!(windows_sys::Win32::UI::Controls::GetComboBoxInfo(settings.combo, &mut info), 0);
+            crate::win::ui::emit_control_metadata("settings-combo-popup", info.hwndList);
+            SendMessageW(settings.combo, 0x014F, 0, 0);
+        }
+    }
+
+    #[test]
+    fn refused_settings_actions_show_inline_failure_and_restore_effective_values() {
+        let settings = Settings::open(std::ptr::null_mut(), &snapshot(), std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        unsafe {
+            SendMessageW(settings.combo, CB_SETCURSEL, 0, 0);
+            SendMessageW(settings.window, WM_COMMAND, COMBO as usize | ((CBN_SELCHANGE as usize) << 16), 0);
+            assert_eq!(SendMessageW(settings.combo, CB_GETCURSEL, 0, 0), 1);
+            assert!(window_text(GetDlgItem(settings.window, 107)).contains("not saved"), "a failed save must explain the rollback");
+            for command in [SELECT_MONITORS, OPEN_PROFILES, RELOAD_PROFILES, OPEN_REPOSITORY] {
+                SendMessageW(settings.window, WM_COMMAND, command as usize, 0);
+                assert!(!window_text(GetDlgItem(settings.window, 107)).is_empty(), "action {command} failed silently");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_checkbox_reflects_effective_registration() {
+        let mut snapshot = snapshot();
+        snapshot.start_at_logon = true;
+        let settings = Settings::open(std::ptr::null_mut(), &snapshot, std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        unsafe {
+            assert_eq!(SendMessageW(GetDlgItem(settings.window, STARTUP_BOX), BM_GETCHECK, 0, 0), 1,
+                "startup checkbox must reflect the actual registration snapshot");
+        }
+    }
+
+    #[test]
+    fn startup_handler_restores_verified_state_and_explains_rejection() {
+        fn read(user: *mut c_void) -> Snapshot { unsafe { (*(user as *const Snapshot)).clone() } }
+        fn save(user: *mut c_void, enabled: bool) -> bool {
+            unsafe { (*(user as *mut Snapshot)).start_at_logon = enabled; }
+            true
+        }
+        let mut stored = snapshot();
+        let user = &mut stored as *mut _ as *mut c_void;
+        let mut settings = Settings::open(std::ptr::null_mut(), &stored, user, read, reject_fixture).unwrap();
+        settings.set_startup_handler(save);
+        unsafe {
+            let startup = GetDlgItem(settings.window, STARTUP_BOX);
+            assert_ne!(windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(startup), 0);
+            SendMessageW(startup, BM_SETCHECK, 1, 0);
+            SendMessageW(settings.window, WM_COMMAND, STARTUP_BOX as usize, 0);
+            assert!(stored.start_at_logon);
+            assert_eq!(SendMessageW(startup, BM_GETCHECK, 0, 0), 1);
+            settings.set_startup_handler(|_, _| false);
+            SendMessageW(startup, BM_SETCHECK, 0, 0);
+            SendMessageW(settings.window, WM_COMMAND, STARTUP_BOX as usize, 0);
+            assert_eq!(SendMessageW(startup, BM_GETCHECK, 0, 0), 1);
+            assert!(window_text(GetDlgItem(settings.window, STATUS)).contains("not saved"));
+            crate::win::ui::emit_control_metadata("settings-startup-error", settings.window);
+        }
+    }
+
+    #[test]
+    fn native_tab_order_includes_every_enabled_action_in_both_directions() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, GetNextDlgTabItem};
+        let mut settings = Settings::open(std::ptr::null_mut(), &snapshot(), std::ptr::null_mut(), read_fixture, reject_fixture).unwrap();
+        settings.set_startup_handler(|_, _| false);
+        let ids = [COMBO, MONITOR_NAME_BOX, STARTUP_BOX, SELECT_MONITORS, OPEN_PROFILES, RELOAD_PROFILES, OPEN_REPOSITORY, CLOSE];
+        unsafe {
+            let mut current = std::ptr::null_mut();
+            for id in ids {
+                current = GetNextDlgTabItem(settings.window, current, 0);
+                assert_eq!(GetDlgCtrlID(current), id);
+            }
+            for id in ids[..ids.len() - 1].iter().rev() {
+                current = GetNextDlgTabItem(settings.window, current, 1);
+                assert_eq!(GetDlgCtrlID(current), *id);
+            }
+            SendMessageW(settings.window, WM_COMMAND, CLOSE as usize, 0);
+            assert!(!settings.is_open());
         }
     }
 
@@ -770,11 +995,12 @@ mod tests {
                 COMBO,
                 MONITOR_NAME_BOX,
                 STARTUP_BOX,
-                0,
+                SUMMARY,
                 SELECT_MONITORS,
                 OPEN_PROFILES,
                 RELOAD_PROFILES,
                 OPEN_REPOSITORY,
+                STATUS,
                 CLOSE
             ]
         );
@@ -788,7 +1014,7 @@ mod tests {
     fn every_control_is_reachable_from_the_keyboard() {
         // Static rows are labels; every interactive row carries WS_TABSTOP.
         for row in items(&snapshot()) {
-            let interactive = matches!(row.class, Class::ComboBox) || row.id != 0;
+            let interactive = !matches!(row.class, Class::Static);
             if interactive {
                 assert_ne!(row.style & WS_TABSTOP, 0, "control {} is not tabbable", row.id);
             }
@@ -809,12 +1035,9 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_row_admits_that_this_build_registers_nothing() {
-        assert_eq!(
-            startup_text(false),
-            "Launch at Windows startup (not registered by this build)"
-        );
-        assert_eq!(startup_text(true), "Launch at Windows startup");
+    fn startup_caption_names_the_option_not_build_capability() {
+        assert_eq!(startup_text(false), "Launch at Windows &startup");
+        assert_eq!(startup_text(true), startup_text(false));
     }
 
     #[test]
@@ -823,6 +1046,13 @@ mod tests {
             summary_text(2, 3),
             "2 monitor(s) controlled, 3 profile(s) loaded"
         );
+    }
+
+    #[test]
+    fn selector_rows_support_the_shared_amber_painter() {
+        let style = combo_style();
+        assert_ne!(style & 0x0010, 0, "CBS_OWNERDRAWFIXED must route both popup and field to the painter");
+        assert_ne!(style & 0x0200, 0, "CBS_HASSTRINGS preserves accessible native item text");
     }
 
     #[test]
@@ -835,18 +1065,19 @@ mod tests {
             .map(|row| row.rect.0 + row.rect.2)
             .max()
             .unwrap_or(0);
-        assert!(width <= 246, "a control is wider than the dialog: {width}");
+        assert!(width <= DIALOG_WIDTH, "a control is wider than the dialog: {width}");
         let height = rows
             .iter()
             .map(|row| row.rect.1 + row.rect.3)
             .max()
             .unwrap_or(0);
-        assert!(height <= 184, "a control is taller than the dialog: {height}");
-        // No two rows in the same column overlap vertically.
+        assert!(height <= DIALOG_HEIGHT, "a control is taller than the dialog: {height}");
+        // The combo template height includes its popup; only the closed field participates in layout.
         for (index, left) in rows.iter().enumerate() {
             for right in rows.iter().skip(index + 1) {
-                let overlap = left.rect.1 < right.rect.1 + right.rect.3
-                    && right.rect.1 < left.rect.1 + left.rect.3;
+                let closed_height = |row: &Item| if row.id == COMBO { 14 } else { row.rect.3 };
+                let overlap = left.rect.1 < right.rect.1 + closed_height(right)
+                    && right.rect.1 < left.rect.1 + closed_height(left);
                 let same_column = left.rect.0 == right.rect.0;
                 assert!(!(overlap && same_column), "rows overlap at {}", left.rect.1);
             }
